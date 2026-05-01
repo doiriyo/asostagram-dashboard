@@ -407,9 +407,9 @@ function collectFeedInsights() {
 
   const existingIds = getExistingMediaIds(sheet, 13); // メディアID = N列(index 13)
 
-  // 2025年度（2025/4/1〜2026/3/31）の全投稿を取得
+  // 2025/4/1以降の全投稿を取得（現在まで）
   const sinceDate = new Date('2025-04-01T00:00:00+09:00');
-  const untilDate = new Date('2026-03-31T23:59:59+09:00');
+  const untilDate = new Date();
   const allMedia = fetchAllMediaInRange(igUserId, sinceDate, untilDate);
 
   let newCount = 0, updateCount = 0, skippedCount = 0;
@@ -499,9 +499,9 @@ function collectReelsInsights() {
 
   const existingIds = getExistingMediaIds(sheet, 11); // メディアID = L列(index 11)
 
-  // 2025年度（2025/4/1〜2026/3/31）の全投稿を取得
+  // 2025/4/1以降の全投稿を取得（現在まで）
   const sinceDate = new Date('2025-04-01T00:00:00+09:00');
-  const untilDate = new Date('2026-03-31T23:59:59+09:00');
+  const untilDate = new Date();
   const allMedia = fetchAllMediaInRange(igUserId, sinceDate, untilDate);
 
   let newCount = 0, updateCount = 0;
