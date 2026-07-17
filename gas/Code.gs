@@ -81,6 +81,7 @@ const HEADERS = {
     'プロフィールリンクタップ', 'フォロー/アンフォロー',
     'フォロワー都市TOP5', 'フォロワー国TOP5', 'フォロワー性別年齢',
     'リポスト数',
+    'フォロワーリーチ', 'フォロワー外リーチ', 'フォロワー外リーチ比率(%)',
   ],
 };
 
@@ -691,7 +692,8 @@ function collectStoriesInsights() {
 //   views, accounts_engaged, total_interactions,
 //   likes, comments, saves, shares,
 //   profile_links_taps, follows_and_unfollows, follower_count,
-//   reposts (2025年12月追加)
+//   reposts (2025年12月追加),
+//   reach + breakdown=follow_type（フォロワー外リーチ比率・トレンド判定指標）
 // ※ 旧: profile_views, website_clicks → 廃止済み
 // ══════════════════════════════════════════
 
@@ -836,6 +838,9 @@ function collectAccountInsights() {
     }
   } catch (e) { /* スキップ */ }
 
+  // フォロワー外リーチ比率（reachをfollow_typeでbreakdown）
+  const nfr = getNonFollowerReach(igUserId);
+
   sheet.appendRow([
     today,
     followersCount, delta,
@@ -844,9 +849,77 @@ function collectAccountInsights() {
     profileLinksTaps, followsAndUnfollows,
     audienceCity, audienceCountry, audienceGenderAge,
     reposts,
+    nfr.follower, nfr.nonFollower, nfr.rate,
   ]);
 
-  writeLog('INFO', `アカウント全体: ${today} | ${followersCount}フォロワー (${delta >= 0 ? '+' : ''}${delta}) | 閲覧:${views} | インタラクション:${totalInteractions} | リンクタップ:${profileLinksTaps}`);
+  writeLog('INFO', `アカウント全体: ${today} | ${followersCount}フォロワー (${delta >= 0 ? '+' : ''}${delta}) | 閲覧:${views} | インタラクション:${totalInteractions} | リンクタップ:${profileLinksTaps} | フォロワー外リーチ:${nfr.rate !== '' ? nfr.rate + '%' : 'N/A'}`);
+}
+
+/**
+ * フォロワー外リーチを取得（reach + breakdown=follow_type, period=day）。
+ * アルゴリズムのトレンド判定指標（フォロワー外60%超が目安）。
+ * 分母は総リーチ(total_value.value)＝UNKNOWN込みで過大評価を防ぐ。
+ * @returns {{follower:number, nonFollower:number, rate:(number|'')}} rateは%（総リーチ0なら空欄）
+ */
+function getNonFollowerReach(igUserId) {
+  const out = { follower: 0, nonFollower: 0, rate: '' };
+  try {
+    const reachRes = callApi(`${igUserId}/insights`, {
+      metric: 'reach',
+      period: 'day',
+      metric_type: 'total_value',
+      breakdown: 'follow_type',
+    });
+    if (reachRes.data && reachRes.data.length > 0) {
+      const item = reachRes.data[0];
+      const totalReach = item.total_value ? item.total_value.value : 0;
+      const results = (item.total_value && item.total_value.breakdowns && item.total_value.breakdowns.length > 0)
+        ? item.total_value.breakdowns[0].results : [];
+      for (const r of results) {
+        const dim = (r.dimension_values && r.dimension_values[0]) || '';
+        if (dim === 'FOLLOWER') out.follower = r.value || 0;
+        else if (dim === 'NON_FOLLOWER') out.nonFollower = r.value || 0;
+      }
+      if (totalReach > 0) {
+        out.rate = +(out.nonFollower / totalReach * 100).toFixed(1);
+      }
+    }
+  } catch (e) { /* スキップ（取得不可でも収集は継続） */ }
+  return out;
+}
+
+/**
+ * 当日行のフォロワー外リーチ3列を埋める（検証・遡及用）。
+ * 同日ガードでcollectAccountInsightsがスキップされた日でも、
+ * 既存の当日行を壊さず新3列だけ後追いで更新する。
+ */
+function backfillTodayNonFollowerReach() {
+  const igUserId = getSetting('IG_USER_ID');
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(SHEET_NAMES.ACCOUNT);
+  if (!sheet || sheet.getLastRow() < 2) {
+    writeLog('WARN', 'フォロワー外リーチ backfill: アカウントデータがありません');
+    return;
+  }
+  ensureColumns(sheet, HEADERS.ACCOUNT);
+
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const cFollower = headers.indexOf('フォロワーリーチ') + 1;
+  const cNon = headers.indexOf('フォロワー外リーチ') + 1;
+  const cRate = headers.indexOf('フォロワー外リーチ比率(%)') + 1;
+  if (cFollower === 0 || cNon === 0 || cRate === 0) {
+    writeLog('ERROR', 'フォロワー外リーチ backfill: 列が見つかりません');
+    return;
+  }
+
+  const nfr = getNonFollowerReach(igUserId);
+  const row = sheet.getLastRow();
+  sheet.getRange(row, cFollower).setValue(nfr.follower);
+  sheet.getRange(row, cNon).setValue(nfr.nonFollower);
+  sheet.getRange(row, cRate).setValue(nfr.rate);
+
+  const dateStr = sheet.getRange(row, 1).getDisplayValue();
+  writeLog('INFO', `フォロワー外リーチ backfill: ${dateStr} | フォロワー外:${nfr.rate !== '' ? nfr.rate + '%' : 'N/A'}（F:${nfr.follower} / N:${nfr.nonFollower}）`);
 }
 
 
@@ -1281,6 +1354,7 @@ function onOpen() {
     .addItem('リールのみ取得', 'collectReelsInsights')
     .addItem('ストーリーズのみ取得', 'collectStoriesInsights')
     .addItem('アカウント全体のみ取得', 'collectAccountInsights')
+    .addItem('当日フォロワー外リーチを補完', 'backfillTodayNonFollowerReach')
     .addSeparator()
     .addItem('リールサムネイル一括取得', 'backfillReelThumbnails')
     .addSeparator()

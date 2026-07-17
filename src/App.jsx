@@ -50,6 +50,13 @@ const formatDateLong = (raw) => {
   return String(raw)
 }
 
+/** エンゲージメント率を算出（分子÷分母×100、小数1桁）。分母0や欠損は0を返す */
+const rateOf = (numerator, denominator) => {
+  const d = Number(denominator) || 0
+  if (d <= 0) return 0
+  return +((Number(numerator) || 0) / d * 100).toFixed(1)
+}
+
 /** データ配列から年度(4月始まり)・四半期境界を抽出する */
 const getFiscalBoundaries = (chartData) => {
   const results = []
@@ -380,6 +387,19 @@ function AccountTab({ data }) {
     interactions: d['インタラクション数'] || 0,
   }))
 
+  // フォロワー外リーチ比率の推移（値が入っている日のみ。60%超でトレンド判定の目安）
+  const nonFollowerChart = filtered
+    .filter(d => d['フォロワー外リーチ比率(%)'] !== '' && d['フォロワー外リーチ比率(%)'] != null)
+    .map((d, i) => ({
+      idx: i,
+      date: formatDate(d['日付']),
+      rawDate: d['日付'],
+      tooltipDate: formatDateLong(d['日付']),
+      nonFollowerRate: Number(d['フォロワー外リーチ比率(%)']) || 0,
+    }))
+  const latestNonFollowerRate = nonFollowerChart.length > 0
+    ? nonFollowerChart[nonFollowerChart.length - 1].nonFollowerRate : null
+
   const followerBoundaries = getFiscalBoundaries(followerChart)
   const followerFYLabels = getFiscalYearLabels(followerChart, followerBoundaries)
   const dailyBoundaries = getFiscalBoundaries(dailyChart)
@@ -405,6 +425,10 @@ function AccountTab({ data }) {
         <KpiCard label="日平均純増" value={`${dailyAvg}人`} />
         <KpiCard label="昨日の閲覧数" value={(latest['閲覧数'] || 0).toLocaleString()} />
         <KpiCard label="昨日のインタラクション" value={(latest['インタラクション数'] || 0).toLocaleString()} />
+        {latestNonFollowerRate != null && (
+          <KpiCard label="フォロワー外リーチ比率" value={`${latestNonFollowerRate}%`}
+            sub={latestNonFollowerRate >= 60 ? 'トレンド目安60%超 ✅' : '目安60%'} />
+        )}
       </div>
 
       <SectionTitle>フォロワー推移</SectionTitle>
@@ -492,6 +516,29 @@ function AccountTab({ data }) {
           </LineChart>
         </ResponsiveContainer>
       </div>
+
+      {/* フォロワー外リーチ比率（トレンド判定指標・60%超が目安） */}
+      {nonFollowerChart.length > 0 && (
+        <>
+          <SectionTitle>フォロワー外リーチ比率（日次・60%超で拡散傾向）</SectionTitle>
+          <div style={{ background: C.card, borderRadius: 12, border: `1px solid ${C.cardBorder}`, padding: '16px 12px 8px' }}>
+            <ResponsiveContainer width="100%" height={200}>
+              <LineChart data={nonFollowerChart} margin={{ top: 20 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={C.cardBorder} vertical={false} />
+                <XAxis dataKey="idx" type="number" domain={[0, nonFollowerChart.length - 1]}
+                  tickFormatter={i => nonFollowerChart[Math.round(i)]?.date || ''}
+                  tick={{ fontSize: 10, fill: C.textMuted }} tickLine={false} />
+                <YAxis domain={[0, 100]} tick={{ fontSize: 10, fill: C.textMuted }} tickLine={false} axisLine={false}
+                  tickFormatter={v => `${v}%`} />
+                <Tooltip content={<ChartTooltip />} />
+                <ReferenceLine y={60} stroke={C.accent} strokeDasharray="5 4"
+                  label={{ value: 'トレンド目安 60%', position: 'insideTopRight', fontSize: 10, fill: C.accent }} />
+                <Line type="monotone" dataKey="nonFollowerRate" name="フォロワー外リーチ比率" stroke={C.blue} strokeWidth={2} dot={false} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </>
+      )}
 
       {/* フォロワー属性（常に最新データを使用） */}
       {data[data.length - 1]['フォロワー都市TOP5'] && (
@@ -730,7 +777,7 @@ function FeedTab({ data, titleMap, onSaveTitle }) {
 
 const ReelsDataTable = ({ data, titleMap, onSaveTitle, onSaveFollowers, perPage = 100 }) => {
   const [page, setPage] = useState(1)
-  const headers = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー', 'スキップ率(%)', 'クロスポスト再生', 'リポスト']
+  const headers = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー', 'シェア率(%)', 'いいね率(%)', '保存率(%)', 'スキップ率(%)', 'クロスポスト再生', 'リポスト']
   const followersColIndex = 8
   const titleColIndex = 1
 
@@ -739,6 +786,7 @@ const ReelsDataTable = ({ data, titleMap, onSaveTitle, onSaveFollowers, perPage 
     d['閲覧数'] || 0, d['リーチ'] || 0, d['いいね'] || 0,
     d['保存数'] || 0, d['シェア'] || 0, +((d['平均視聴時間(秒)'] || 0) / 1000).toFixed(2),
     { mediaId: d['メディアID'], value: d['獲得フォロワー数'] },
+    rateOf(d['シェア'], d['リーチ']), rateOf(d['いいね'], d['リーチ']), rateOf(d['保存数'], d['リーチ']),
     d['スキップ率(%)'] || 0, d['クロスポスト再生数'] || 0, d['リポスト数'] || 0,
   ])
 
@@ -808,6 +856,12 @@ function ReelsTab({ data, titleMap, onSaveTitle, onSaveFollowers }) {
   const totalReach = data.reduce((s, d) => s + (d['リーチ'] || 0), 0)
   const totalSaves = data.reduce((s, d) => s + (d['保存数'] || 0), 0)
   const totalShares = data.reduce((s, d) => s + (d['シェア'] || 0), 0)
+  const totalLikes = data.reduce((s, d) => s + (d['いいね'] || 0), 0)
+
+  // アルゴリズム重要指標: 全リール合算のリーチに対する比率（規模差を正規化した平均率）
+  const shareRate = rateOf(totalShares, totalReach)
+  const likeRate = rateOf(totalLikes, totalReach)
+  const saveRate = rateOf(totalSaves, totalReach)
 
   const avgWatchTimes = data.filter(d => d['平均視聴時間(秒)'] > 0)
   const overallAvgWatch = avgWatchTimes.length > 0
@@ -834,6 +888,13 @@ function ReelsTab({ data, titleMap, onSaveTitle, onSaveFollowers }) {
         <KpiCard label="平均視聴時間" value={`${overallAvgWatch}秒`} />
       </div>
 
+      <SectionTitle>アルゴリズム重要指標（リーチ比・高いほど拡散されやすい）</SectionTitle>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        <KpiCard label="シェア率" value={`${shareRate}%`} accent />
+        <KpiCard label="いいね率" value={`${likeRate}%`} />
+        <KpiCard label="保存率" value={`${saveRate}%`} />
+      </div>
+
       <SectionTitle>閲覧数・リーチ TOP10</SectionTitle>
       <div style={{ background: C.card, borderRadius: 12, border: `1px solid ${C.cardBorder}`, padding: '16px 12px 8px' }}>
         <ResponsiveContainer width="100%" height={300}>
@@ -850,12 +911,13 @@ function ReelsTab({ data, titleMap, onSaveTitle, onSaveFollowers }) {
       </div>
 
       {(() => {
-        const reelsHeaders = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー', 'スキップ率(%)', 'クロスポスト再生', 'リポスト']
+        const reelsHeaders = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー', 'シェア率(%)', 'いいね率(%)', '保存率(%)', 'スキップ率(%)', 'クロスポスト再生', 'リポスト']
         const reelsRows = data.map(d => [
           formatDateLong(d['投稿日']), { content: d['内容'] },
           d['閲覧数'] || 0, d['リーチ'] || 0, d['いいね'] || 0,
           d['保存数'] || 0, d['シェア'] || 0, +((d['平均視聴時間(秒)'] || 0) / 1000).toFixed(2),
           { mediaId: d['メディアID'], value: d['獲得フォロワー数'] },
+          rateOf(d['シェア'], d['リーチ']), rateOf(d['いいね'], d['リーチ']), rateOf(d['保存数'], d['リーチ']),
           d['スキップ率(%)'] || 0, d['クロスポスト再生数'] || 0, d['リポスト数'] || 0,
         ])
         return (
