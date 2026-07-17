@@ -3,8 +3,15 @@
 // ============================================================
 //
 // 【概要】
-// Instagram Graph API (v21+) 2025年仕様対応版
+// Instagram Graph API (v25.0) 2026年仕様対応版
 // 2025年1月〜4月のAPI廃止・置換に完全対応
+// 2026年7月: APIバージョンをv21.0→v25.0へ更新、
+//            follower_demographicsにtimeframe(必須化)を追加
+//            2025年12月〜2026年6月の新メトリクスを追加:
+//              投稿/リール/アカウント: reposts（リポスト数）
+//              リール: reels_skip_rate（スキップ率）, crossposted_views（クロスポスト再生数）
+//              ストーリー: link_clicks（リンククリック数）
+//            ※新列は各シート末尾に自動追加（ensureColumns）。既存列・既存データは不変
 //
 // 【シート構成（7シート）】
 // 1. 通常投稿       - 静止画・カルーセルのインサイト
@@ -38,7 +45,7 @@ const SHEET_NAMES = {
   TITLES: 'タイトル',
 };
 
-const API_VERSION = 'v21.0';
+const API_VERSION = 'v25.0';
 const API_BASE = `https://graph.facebook.com/${API_VERSION}`;
 
 // 各シートのヘッダー（2025年API仕様準拠）
@@ -48,6 +55,7 @@ const HEADERS = {
     '閲覧数', 'リーチ', 'いいね', 'コメント', '保存数', 'シェア',
     'インタラクション合計', 'フォロー数', 'プロフィールアクティビティ', 'プロフィール訪問数',
     'メディアID', '最終更新',
+    'リポスト数',
   ],
   REELS: [
     '投稿日', '内容',
@@ -56,12 +64,14 @@ const HEADERS = {
     '平均視聴時間(秒)', '総再生時間(秒)',
     'メディアID', '最終更新',
     'サムネイルDriveID', '獲得フォロワー数',
+    'スキップ率(%)', 'クロスポスト再生数', 'リポスト数',
   ],
   STORIES: [
     '投稿日', '内容',
     '閲覧数', 'リーチ', 'シェア', 'インタラクション合計',
     'フォロー数', 'プロフィールアクティビティ', 'プロフィール訪問数', 'ナビゲーション',
     'メディアID', '最終更新',
+    'リンククリック数',
   ],
   ACCOUNT: [
     '日付',
@@ -70,6 +80,7 @@ const HEADERS = {
     'インタラクション数', 'いいね数', 'コメント数', '保存数', 'シェア数',
     'プロフィールリンクタップ', 'フォロー/アンフォロー',
     'フォロワー都市TOP5', 'フォロワー国TOP5', 'フォロワー性別年齢',
+    'リポスト数',
   ],
 };
 
@@ -125,7 +136,7 @@ function writeLog(level, message) {
 
 // ── Instagram Graph API ──────────────────
 
-function callApi(endpoint, params = {}) {
+function callApi(endpoint, params = {}, options = {}) {
   const token = getSetting('ACCESS_TOKEN');
   if (!token) {
     throw new Error('ACCESS_TOKENが設定されていません。設定シートを確認してください。');
@@ -157,13 +168,24 @@ function callApi(endpoint, params = {}) {
         continue;
       }
 
-      writeLog('ERROR', `API Error ${code}: ${JSON.stringify(body.error)}`);
-      if (attempt === maxRetries) throw new Error(`API Error: ${body.error?.message}`);
+      // 再試行しても無駄なエラー（4xxクライアントエラー / is_transient:false）は即中断。
+      // 例: crossposted_views をFB未連携リールで要求（subcode 2207086）等。
+      const nonRetryable = (code >= 400 && code < 500 && code !== 429)
+        || (body.error && body.error.is_transient === false);
+      // optional指定（任意メトリクス）の想定内失敗はERROR扱いにせず静かに諦める
+      if (!options.optional) {
+        writeLog('ERROR', `API Error ${code}: ${JSON.stringify(body.error)}`);
+      }
+      if (nonRetryable || attempt === maxRetries) {
+        const err = new Error(`API Error: ${body.error?.message}`);
+        err.apiHandled = true; // 下のcatchでリトライさせず確実に上位へ投げる
+        throw err;
+      }
       Utilities.sleep(5000 * attempt);
 
     } catch (e) {
-      if (e.message.includes('アクセストークン')) throw e;
-      if (attempt === maxRetries) throw e;
+      if (e.message.includes('アクセストークン') || e.apiHandled) throw e;
+      if (attempt === maxRetries || options.optional) throw e;
       writeLog('WARN', `リトライ ${attempt}/${maxRetries}: ${e.message}`);
       Utilities.sleep(5000 * attempt);
     }
@@ -175,7 +197,9 @@ function callApi(endpoint, params = {}) {
  */
 function safeGetInsight(mediaId, metric) {
   try {
-    const response = callApi(`${mediaId}/insights`, { metric: metric });
+    // optional: 非対応/取得不可（例: FB未連携リールのcrossposted_views）でも
+    // リトライせずERRORログも出さず、静かに0へフォールバックする
+    const response = callApi(`${mediaId}/insights`, { metric: metric }, { optional: true });
     if (response.data && response.data.length > 0) {
       return response.data[0].values[0].value;
     }
@@ -276,6 +300,21 @@ function updateRow(sheet, mediaId, mediaIdColIndex, updates) {
     }
   }
   return false;
+}
+
+/**
+ * 既存シートのヘッダー行に不足している列名を末尾に追加する。
+ * 既存の列位置・既存データには一切触れない（末尾追記のみ）。
+ * 2026年新メトリクス列（リポスト数・スキップ率等）の自動マイグレーション用。
+ */
+function ensureColumns(sheet, headers) {
+  if (sheet.getLastRow() === 0) return;
+  const current = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const missing = headers.filter(h => current.indexOf(h) === -1);
+  if (missing.length > 0) {
+    sheet.getRange(1, current.length + 1, 1, missing.length).setValues([missing]);
+    writeLog('INFO', `${sheet.getName()}: ヘッダー列を追加 → ${missing.join(', ')}`);
+  }
 }
 
 
@@ -404,6 +443,7 @@ function collectFeedInsights() {
   const sheet = ss.getSheetByName(SHEET_NAMES.FEED);
 
   if (sheet.getLastRow() === 0) sheet.appendRow(HEADERS.FEED);
+  ensureColumns(sheet, HEADERS.FEED); // 2026年新列（リポスト数）を自動補完
 
   const existingIds = getExistingMediaIds(sheet, 13); // メディアID = N列(index 13)
 
@@ -443,6 +483,7 @@ function collectFeedInsights() {
     const follows = safeGetInsight(media.id, 'follows');
     const profileActivity = safeGetInsight(media.id, 'profile_activity');
     const profileVisits = safeGetInsight(media.id, 'profile_visits');
+    const reposts = safeGetInsight(media.id, 'reposts'); // 2025年12月追加メトリクス
 
     const postDate = Utilities.formatDate(new Date(media.timestamp), 'Asia/Tokyo', 'yyyy/M/d');
     const caption = (media.caption || '').substring(0, 100);
@@ -460,6 +501,7 @@ function collectFeedInsights() {
         12: profileActivity,              // プロフィールアクティビティ
         13: profileVisits,                // プロフィール訪問数
         15: new Date(),                   // 最終更新
+        16: reposts,                      // リポスト数
       });
       updateCount++;
     } else {
@@ -469,6 +511,7 @@ function collectFeedInsights() {
         base.saved || 0, shares,
         totalInteractions, follows, profileActivity, profileVisits,
         media.id, new Date(),
+        reposts,
       ]);
       newCount++;
       existingIds.add(media.id); // 次回実行時の重複防止
@@ -486,7 +529,8 @@ function collectFeedInsights() {
 // 使用メトリクス:
 //   views (旧plays), reach, saved,
 //   shares, total_interactions,
-//   ig_reels_avg_watch_time, ig_reels_video_view_total_time
+//   ig_reels_avg_watch_time, ig_reels_video_view_total_time,
+//   reels_skip_rate, crossposted_views, reposts (2025年12月追加)
 // ※ follows はリールでは非対応（通常投稿・ストーリーズのみ）
 // ══════════════════════════════════════════
 
@@ -496,6 +540,7 @@ function collectReelsInsights() {
   const sheet = ss.getSheetByName(SHEET_NAMES.REELS);
 
   if (sheet.getLastRow() === 0) sheet.appendRow(HEADERS.REELS);
+  ensureColumns(sheet, HEADERS.REELS); // 2026年新列（スキップ率等）を自動補完
 
   const existingIds = getExistingMediaIds(sheet, 11); // メディアID = L列(index 11)
 
@@ -517,6 +562,10 @@ function collectReelsInsights() {
     const totalInteractions = safeGetInsight(media.id, 'total_interactions');
     const avgWatchTime = safeGetInsight(media.id, 'ig_reels_avg_watch_time');
     const totalWatchTime = safeGetInsight(media.id, 'ig_reels_video_view_total_time');
+    // 2025年12月追加メトリクス
+    const skipRate = safeGetInsight(media.id, 'reels_skip_rate');
+    const crosspostedViews = safeGetInsight(media.id, 'crossposted_views');
+    const reposts = safeGetInsight(media.id, 'reposts');
 
     const postDate = Utilities.formatDate(new Date(media.timestamp), 'Asia/Tokyo', 'yyyy/M/d');
     const caption = (media.caption || '').substring(0, 100);
@@ -535,6 +584,9 @@ function collectReelsInsights() {
           10: avgWatchTime,                 // 平均視聴時間
           11: totalWatchTime,               // 総再生時間
           13: new Date(),                   // 最終更新
+          16: skipRate,                     // スキップ率(%)
+          17: crosspostedViews,             // クロスポスト再生数
+          18: reposts,                      // リポスト数
         });
         updateCount++;
       }
@@ -553,6 +605,8 @@ function collectReelsInsights() {
         avgWatchTime, totalWatchTime,
         media.id, new Date(),
         thumbDriveId,
+        '', // 獲得フォロワー数（ダッシュボードから手入力）
+        skipRate, crosspostedViews, reposts,
       ]);
       newCount++;
     }
@@ -568,7 +622,8 @@ function collectReelsInsights() {
 // ──────────────────────────────────────────
 // 使用メトリクス:
 //   views, reach, shares, total_interactions,
-//   follows, profile_activity, profile_visits, navigation
+//   follows, profile_activity, profile_visits, navigation,
+//   link_clicks (2026年6月追加・リンクスタンプのタップ数)
 // ══════════════════════════════════════════
 
 function collectStoriesInsights() {
@@ -577,6 +632,7 @@ function collectStoriesInsights() {
   const sheet = ss.getSheetByName(SHEET_NAMES.STORIES);
 
   if (sheet.getLastRow() === 0) sheet.appendRow(HEADERS.STORIES);
+  ensureColumns(sheet, HEADERS.STORIES); // 2026年新列（リンククリック数）を自動補完
 
   const existingIds = getExistingMediaIds(sheet, 10); // メディアID = K列(index 10)
 
@@ -608,6 +664,7 @@ function collectStoriesInsights() {
     const profileActivity = safeGetInsight(story.id, 'profile_activity');
     const profileVisits = safeGetInsight(story.id, 'profile_visits');
     const navigation = safeGetInsight(story.id, 'navigation');
+    const linkClicks = safeGetInsight(story.id, 'link_clicks'); // 2026年6月追加メトリクス
 
     const postDate = Utilities.formatDate(new Date(story.timestamp), 'Asia/Tokyo', 'yyyy/M/d');
     const caption = (story.caption || '').substring(0, 100);
@@ -617,6 +674,7 @@ function collectStoriesInsights() {
       views, reach, shares, totalInteractions,
       follows, profileActivity, profileVisits, navigation,
       story.id, new Date(),
+      linkClicks,
     ]);
     newCount++;
     Utilities.sleep(1000);
@@ -632,7 +690,8 @@ function collectStoriesInsights() {
 // 使用メトリクス（2025年新指標群）:
 //   views, accounts_engaged, total_interactions,
 //   likes, comments, saves, shares,
-//   profile_links_taps, follows_and_unfollows, follower_count
+//   profile_links_taps, follows_and_unfollows, follower_count,
+//   reposts (2025年12月追加)
 // ※ 旧: profile_views, website_clicks → 廃止済み
 // ══════════════════════════════════════════
 
@@ -642,6 +701,7 @@ function collectAccountInsights() {
   const sheet = ss.getSheetByName(SHEET_NAMES.ACCOUNT);
 
   if (sheet.getLastRow() === 0) sheet.appendRow(HEADERS.ACCOUNT);
+  ensureColumns(sheet, HEADERS.ACCOUNT); // 2026年新列（リポスト数）を自動補完
 
   const today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/M/d');
 
@@ -674,11 +734,12 @@ function collectAccountInsights() {
   let shares = 0;
   let profileLinksTaps = 0;
   let followsAndUnfollows = 0;
+  let reposts = 0;
 
   // 一括取得できるメトリクスをまとめて取得
   try {
     const dayInsights = callApi(`${igUserId}/insights`, {
-      metric: 'views,accounts_engaged,total_interactions,likes,comments,saves,shares,profile_links_taps,follows_and_unfollows',
+      metric: 'views,accounts_engaged,total_interactions,likes,comments,saves,shares,profile_links_taps,follows_and_unfollows,reposts',
       metric_type: 'total_value',
       period: 'day',
     });
@@ -694,13 +755,14 @@ function collectAccountInsights() {
         case 'shares': shares = val; break;
         case 'profile_links_taps': profileLinksTaps = val; break;
         case 'follows_and_unfollows': followsAndUnfollows = val; break;
+        case 'reposts': reposts = val; break;
       }
     }
   } catch (e) {
     writeLog('WARN', `アカウント日次指標取得失敗: ${e.message}`);
     // 個別に取得を試みる
-    const metrics = ['views', 'accounts_engaged', 'total_interactions', 'likes', 'comments', 'saves', 'shares', 'profile_links_taps', 'follows_and_unfollows'];
-    const values = { views: 0, accounts_engaged: 0, total_interactions: 0, likes: 0, comments: 0, saves: 0, shares: 0, profile_links_taps: 0, follows_and_unfollows: 0 };
+    const metrics = ['views', 'accounts_engaged', 'total_interactions', 'likes', 'comments', 'saves', 'shares', 'profile_links_taps', 'follows_and_unfollows', 'reposts'];
+    const values = { views: 0, accounts_engaged: 0, total_interactions: 0, likes: 0, comments: 0, saves: 0, shares: 0, profile_links_taps: 0, follows_and_unfollows: 0, reposts: 0 };
     for (const m of metrics) {
       try {
         const res = callApi(`${igUserId}/insights`, { metric: m, metric_type: 'total_value', period: 'day' });
@@ -718,6 +780,7 @@ function collectAccountInsights() {
     shares = values.shares;
     profileLinksTaps = values.profile_links_taps;
     followsAndUnfollows = values.follows_and_unfollows;
+    reposts = values.reposts;
   }
 
   // フォロワー属性（lifetime）- breakdownパラメータが必須
@@ -730,6 +793,7 @@ function collectAccountInsights() {
     const cityRes = callApi(`${igUserId}/insights`, {
       metric: 'follower_demographics',
       period: 'lifetime',
+      timeframe: 'this_month', // 2025年以降の仕様でdemographics系は必須
       metric_type: 'total_value',
       breakdown: 'city',
     });
@@ -745,6 +809,7 @@ function collectAccountInsights() {
     const countryRes = callApi(`${igUserId}/insights`, {
       metric: 'follower_demographics',
       period: 'lifetime',
+      timeframe: 'this_month', // 2025年以降の仕様でdemographics系は必須
       metric_type: 'total_value',
       breakdown: 'country',
     });
@@ -760,6 +825,7 @@ function collectAccountInsights() {
     const genderRes = callApi(`${igUserId}/insights`, {
       metric: 'follower_demographics',
       period: 'lifetime',
+      timeframe: 'this_month', // 2025年以降の仕様でdemographics系は必須
       metric_type: 'total_value',
       breakdown: 'gender,age',
     });
@@ -777,6 +843,7 @@ function collectAccountInsights() {
     totalInteractions, likes, comments, saves, shares,
     profileLinksTaps, followsAndUnfollows,
     audienceCity, audienceCountry, audienceGenderAge,
+    reposts,
   ]);
 
   writeLog('INFO', `アカウント全体: ${today} | ${followersCount}フォロワー (${delta >= 0 ? '+' : ''}${delta}) | 閲覧:${views} | インタラクション:${totalInteractions} | リンクタップ:${profileLinksTaps}`);
@@ -963,8 +1030,8 @@ function debugInsights() {
 
     // 2025年公式仕様準拠のメトリクス
     const metrics = m.media_product_type === 'REELS'
-      ? ['views', 'reach', 'saved', 'shares', 'total_interactions', 'ig_reels_avg_watch_time', 'ig_reels_video_view_total_time']
-      : ['views', 'reach', 'saved', 'shares', 'total_interactions', 'follows', 'profile_activity', 'profile_visits'];
+      ? ['views', 'reach', 'saved', 'shares', 'total_interactions', 'ig_reels_avg_watch_time', 'ig_reels_video_view_total_time', 'reels_skip_rate', 'crossposted_views', 'reposts']
+      : ['views', 'reach', 'saved', 'shares', 'total_interactions', 'follows', 'profile_activity', 'profile_visits', 'reposts'];
 
     for (const metric of metrics) {
       const insightsUrl = `${API_BASE}/${m.id}/insights?metric=${metric}&access_token=${encodeURIComponent(token)}`;
@@ -986,7 +1053,7 @@ function debugInsights() {
 
   // アカウント指標もテスト
   Logger.log('\n=== アカウント全体指標テスト ===');
-  const accountMetrics = ['views', 'accounts_engaged', 'total_interactions', 'likes', 'comments', 'saves', 'shares', 'profile_links_taps', 'follows_and_unfollows'];
+  const accountMetrics = ['views', 'accounts_engaged', 'total_interactions', 'likes', 'comments', 'saves', 'shares', 'profile_links_taps', 'follows_and_unfollows', 'reposts'];
   for (const m of accountMetrics) {
     const url = `${API_BASE}/${igUserId}/insights?metric=${m}&metric_type=total_value&period=day&access_token=${encodeURIComponent(token)}`;
     const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });

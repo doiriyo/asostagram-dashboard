@@ -697,11 +697,12 @@ function FeedTab({ data, titleMap, onSaveTitle }) {
       </div>
 
       {(() => {
-        const feedHeaders = ['投稿日', 'タイトル', 'タイプ', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', 'フォロー']
+        const feedHeaders = ['投稿日', 'タイトル', 'タイプ', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', 'フォロー', 'リポスト']
         const feedRows = data.map(d => [
           formatDateLong(d['投稿日']), { content: d['内容'] }, d['メディアタイプ'],
           d['閲覧数'] || 0, d['リーチ'] || 0, d['いいね'] || 0,
           d['保存数'] || 0, d['シェア'] || 0, d['フォロー数'] || 0,
+          d['リポスト数'] || 0,
         ])
         return (
           <>
@@ -729,7 +730,7 @@ function FeedTab({ data, titleMap, onSaveTitle }) {
 
 const ReelsDataTable = ({ data, titleMap, onSaveTitle, onSaveFollowers, perPage = 100 }) => {
   const [page, setPage] = useState(1)
-  const headers = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー']
+  const headers = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー', 'スキップ率(%)', 'クロスポスト再生', 'リポスト']
   const followersColIndex = 8
   const titleColIndex = 1
 
@@ -738,6 +739,7 @@ const ReelsDataTable = ({ data, titleMap, onSaveTitle, onSaveFollowers, perPage 
     d['閲覧数'] || 0, d['リーチ'] || 0, d['いいね'] || 0,
     d['保存数'] || 0, d['シェア'] || 0, +((d['平均視聴時間(秒)'] || 0) / 1000).toFixed(2),
     { mediaId: d['メディアID'], value: d['獲得フォロワー数'] },
+    d['スキップ率(%)'] || 0, d['クロスポスト再生数'] || 0, d['リポスト数'] || 0,
   ])
 
   const { sortedRows, sortCol, sortDir, handleSort } = useSortableTable(rows)
@@ -848,12 +850,13 @@ function ReelsTab({ data, titleMap, onSaveTitle, onSaveFollowers }) {
       </div>
 
       {(() => {
-        const reelsHeaders = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー']
+        const reelsHeaders = ['投稿日', 'タイトル', '閲覧数', 'リーチ', 'いいね', '保存', 'シェア', '平均視聴(秒)', 'フォロワー', 'スキップ率(%)', 'クロスポスト再生', 'リポスト']
         const reelsRows = data.map(d => [
           formatDateLong(d['投稿日']), { content: d['内容'] },
           d['閲覧数'] || 0, d['リーチ'] || 0, d['いいね'] || 0,
           d['保存数'] || 0, d['シェア'] || 0, +((d['平均視聴時間(秒)'] || 0) / 1000).toFixed(2),
           { mediaId: d['メディアID'], value: d['獲得フォロワー数'] },
+          d['スキップ率(%)'] || 0, d['クロスポスト再生数'] || 0, d['リポスト数'] || 0,
         ])
         return (
           <>
@@ -891,11 +894,12 @@ function StoriesTab({ data }) {
       </div>
 
       {(() => {
-        const stHeaders = ['投稿日', '内容', '閲覧数', 'リーチ', 'シェア', 'フォロー', 'ナビゲーション']
+        const stHeaders = ['投稿日', '内容', '閲覧数', 'リーチ', 'シェア', 'フォロー', 'ナビゲーション', 'リンククリック']
         const stRows = data.map(d => [
           formatDateLong(d['投稿日']), d['内容'],
           d['閲覧数'] || 0, d['リーチ'] || 0, d['シェア'] || 0,
           d['フォロー数'] || 0, d['ナビゲーション'] || 0,
+          d['リンククリック数'] || 0,
         ])
         return (
           <>
