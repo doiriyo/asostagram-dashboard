@@ -760,6 +760,10 @@ function collectAccountInsights() {
   let reposts = 0;
 
   // 一括取得できるメトリクスをまとめて取得
+  // ※ 期間指定なしのため、返る値は直近2つの集計日（JST 17時区切り）の合算＝約38時間分で、
+  //   隣り合う日と一部重複する（詳細は fetchAccountDayMetrics のコメント）。
+  //   過去データとの連続性を優先し、この方法のまま運用する（2026/12/24 決定）。
+  //   1日分に切り替える場合は since/until で確定済みの集計日1つを指定する。
   try {
     const dayInsights = callApi(`${igUserId}/insights`, {
       metric: 'views,accounts_engaged,total_interactions,likes,comments,saves,shares,profile_links_taps,follows_and_unfollows,reposts',
@@ -951,8 +955,9 @@ function backfillTodayNonFollowerReach() {
 // ・日次指標（閲覧数〜リポスト数、フォロワー内外リーチ）: APIから再取得
 // ・フォロワー数: 過去日の値はAPIで取得できないため、前後の実測値から按分した推定値
 // ・フォロワー属性（都市/国/性別年齢）: 過去時点の値は取得できないため空欄
-// 欠損直後の行（復旧日の行）は定時外に収集され集計時間が短いことが多いので、日次指標を取り直す。
+// 欠損直後の行（復旧日の行）は定時外に収集されているので、同じ方法で日次指標を取り直す。
 // 書き込み前に内容を確認ダイアログで表示する。
+// 取り直す時間幅の根拠は fetchAccountDayMetrics のコメントを参照。
 // ══════════════════════════════════════════
 
 const ACCOUNT_DAY_METRICS = {
@@ -1010,12 +1015,18 @@ function interpolateFollowers(before, after, count) {
 
 /**
  * 行の日付 D に対応する日次指標を取り直す。
- * 定時収集（朝7時）の行は「前日のUTC日（JST 前日9:00〜当日9:00）」の集計に当たるため、同じ窓を指定する。
+ *
+ * 【集計幅について（2026/12/24 の診断で確認）】
+ * Instagramのアカウント指標は太平洋時間の1日（JST 17:00〜翌17:00）単位で集計されている。
+ * 期間指定なしの定時収集（朝7時）は直近2つの集計日を合算して返すため、行 D の値は
+ *   「D-2日の集計日（確定済み）＋ D-1日の集計日（収集時点までの約14時間分）」になっている。
+ * ここでは同じ2つの集計日を指定して取り直す。D-1日分が丸1日になるぶん、定時収集の値より
+ * 1〜3割ほど大きくなる（収集時点の途中経過は後から再現できない）。
  * 主要指標が取れなければ例外（0で埋めない）。
  */
 function fetchAccountDayMetrics(igUserId, rowDateUtcMs) {
   const until = Math.floor(rowDateUtcMs / 1000);
-  const since = until - 86400;
+  const since = until - 2 * 86400;
   const out = {};
 
   const res = callApi(`${igUserId}/insights`, {
@@ -1123,7 +1134,8 @@ function backfillAccountGaps() {
     let text = '次の内容で書き込みます。\n';
     for (const plan of plans) {
       text += `\n【照合】${plan.check.date} の閲覧数: 記録 ${n(plan.check.recordedViews)} / 取り直し ${n(plan.check.refetchedViews)}\n`
-        + '（取り直しは丸1日分なので、記録より少し多い程度なら正常です。大きく違う場合は「いいえ」を選んでください）\n\n';
+        + '（取り直しは記録より1〜3割多くなるのが正常です。桁が違うなど大きく外れる場合は「いいえ」を選んでください）\n\n';
+      writeLog('INFO', `欠損日の補完 照合: ${plan.check.date} の閲覧数 記録 ${plan.check.recordedViews} / 取り直し ${plan.check.refetchedViews}`);
       for (const r of plan.rows) {
         text += `追加 ${r.date}: 閲覧 ${n(r.metrics['閲覧数'])} / インタラクション ${n(r.metrics['インタラクション数'] || 0)} / フォロワー 約${n(r.followers)}（推定）\n`;
       }
@@ -1167,6 +1179,142 @@ function backfillAccountGaps() {
       ? '書き込みの途中で止まりました。アカウント全体シートの末尾付近を確認してください。'
       : 'シートには何も書き込んでいません。'), ui.ButtonSet.OK);
   }
+}
+
+
+/**
+ * 既にある行の日次指標を、指定した日付範囲について取り直して上書きする。
+ * フォロワー数・フォロワー増減・フォロワー属性には触れない。
+ * 用途: 取得幅を誤って補完した行の修正、定時外に収集した行の修正。
+ */
+function refetchAccountDays() {
+  const ui = SpreadsheetApp.getUi();
+  let writing = false;
+  try {
+    const answer = ui.prompt('日次指標の取り直し',
+      '取り直す日付の範囲を入力してください（例: 2026/12/21-2026/12/24）。1日だけなら日付を1つ。',
+      ui.ButtonSet.OK_CANCEL);
+    if (answer.getSelectedButton() !== ui.Button.OK) return;
+
+    const parts = answer.getResponseText().split(/[-〜~]/).map(t => parseSheetDate(t.trim()));
+    const fromMs = parts[0];
+    const toMs = parts.length > 1 ? parts[1] : parts[0];
+    if (fromMs === null || toMs === null || toMs < fromMs) {
+      ui.alert('日次指標の取り直し', '日付の形式が正しくありません（例: 2026/12/21-2026/12/24）。', ui.ButtonSet.OK);
+      return;
+    }
+    const todayMs = parseSheetDate(Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/M/d'));
+    if (fromMs < todayMs - BACKFILL_MAX_DAYS_AGO * 86400000 || toMs > todayMs) {
+      ui.alert('日次指標の取り直し', `指定できるのは直近${BACKFILL_MAX_DAYS_AGO}日から今日までです。`, ui.ButtonSet.OK);
+      return;
+    }
+
+    const igUserId = getSetting('IG_USER_ID');
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAMES.ACCOUNT);
+    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    const col = name => headers.indexOf(name) + 1;
+    const lastRow = sheet.getLastRow();
+    const firstRow = Math.max(2, lastRow - 45);
+    const dates = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, 1).getDisplayValues().map(r => r[0]);
+
+    const targets = [];
+    dates.forEach((d, i) => {
+      const ms = parseSheetDate(d);
+      if (ms !== null && ms >= fromMs && ms <= toMs) {
+        const row = firstRow + i;
+        targets.push({
+          row, date: d,
+          oldViews: sheet.getRange(row, col('閲覧数')).getValue(),
+          metrics: fetchAccountDayMetrics(igUserId, ms),
+        });
+      }
+    });
+    if (targets.length === 0) {
+      ui.alert('日次指標の取り直し', '指定した範囲の行が見つかりません。', ui.ButtonSet.OK);
+      return;
+    }
+
+    const n = v => Number(v).toLocaleString();
+    const text = '次の行の日次指標を上書きします（フォロワー数・属性は変更しません）。\n\n'
+      + targets.map(t => `${t.date}: 閲覧 ${n(t.oldViews)} → ${n(t.metrics['閲覧数'])}`).join('\n')
+      + '\n\n上書きしますか？';
+    if (ui.alert('日次指標の取り直し', text, ui.ButtonSet.YES_NO) !== ui.Button.YES) return;
+
+    writing = true;
+    for (const t of targets) {
+      for (const name in t.metrics) {
+        if (col(name) > 0) sheet.getRange(t.row, col(name)).setValue(t.metrics[name]);
+      }
+    }
+    writeLog('INFO', '日次指標の取り直し: '
+      + targets.map(t => `${t.date} 閲覧 ${t.oldViews}→${t.metrics['閲覧数']}`).join(' / '));
+    ui.alert('日次指標の取り直し', `${targets.length}日分を上書きしました。`, ui.ButtonSet.OK);
+  } catch (e) {
+    writeLog('ERROR', `日次指標の取り直しに失敗: ${e.message}`);
+    ui.alert('日次指標の取り直しに失敗', e.message + '\n\n' + (writing
+      ? '書き込みの途中で止まりました。もう一度同じ範囲で実行してください。'
+      : 'シートには何も書き込んでいません。'), ui.ButtonSet.OK);
+  }
+}
+
+/**
+ * 診断用（読み取りのみ・シートのデータは変更しない）。
+ * 日次収集（期間指定なし）が実際にどの時間幅を集計しているかを調べるため、
+ * 閲覧数をいくつかの時間幅で取り直し、記録済みの値と並べてログに出す。
+ */
+function debugAccountWindows() {
+  const igUserId = getSetting('IG_USER_ID');
+  const DAY = 86400;
+  const now = Math.floor(Date.now() / 1000);
+  const utc0 = Math.floor(now / DAY) * DAY;                       // 今日のUTC 0時（JST 9時）
+  const pt0 = Math.floor((now - 8 * 3600) / DAY) * DAY + 8 * 3600; // 直近の太平洋時間0時（UTC 8時）
+
+  const views = (since, until) => {
+    const params = { metric: 'views', metric_type: 'total_value', period: 'day' };
+    if (since) { params.since = since; params.until = until; }
+    try {
+      const res = callApi(`${igUserId}/insights`, params, { failFast: true });
+      const item = res.data && res.data[0];
+      // 応答をそのまま出さない（paging のURLにアクセストークンが含まれるため）
+      return item && item.total_value ? item.total_value.value : '値なし';
+    } catch (e) {
+      return `エラー: ${e.message}`;
+    }
+  };
+
+  const lines = [];
+  lines.push(`期間指定なし（日次収集と同じ）: ${views()}`);
+  lines.push(`直近24時間: ${views(now - DAY, now)}`);
+  lines.push(`直近48時間: ${views(now - 2 * DAY, now)}`);
+  lines.push(`今日のUTC 0時〜現在: ${views(utc0, now)}`);
+  lines.push(`昨日のUTC 1日分: ${views(utc0 - DAY, utc0)}`);
+  lines.push(`昨日までのUTC 2日分: ${views(utc0 - 2 * DAY, utc0)}`);
+  lines.push(`直近の太平洋時間 1日分: ${views(pt0 - DAY, pt0)}`);
+
+  // 朝7時に正常収集できていた日について、記録値と各時間幅の取り直し値を比べる
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAMES.ACCOUNT);
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const viewsCol = headers.indexOf('閲覧数') + 1;
+  const firstRow = Math.max(2, sheet.getLastRow() - 20);
+  const count = sheet.getLastRow() - firstRow + 1;
+  const dates = sheet.getRange(firstRow, 1, count, 1).getDisplayValues().map(r => r[0]);
+  const recorded = sheet.getRange(firstRow, viewsCol, count, 1).getValues().map(r => r[0]);
+  for (const target of ['2026/12/18', '2026/12/19', '2026/12/20']) {
+    const idx = dates.indexOf(target);
+    if (idx === -1) continue;
+    const d0 = parseSheetDate(target) / 1000; // 行の日付のUTC 0時
+    const runAt = d0 - DAY + 22 * 3600 + 8 * 60; // 収集時刻（JST 7:08 = 前日UTC 22:08）
+    lines.push(`${target} 記録 ${recorded[idx]}`
+      + ` / UTC前日1日分 ${views(d0 - DAY, d0)}`
+      + ` / UTC前日まで2日分 ${views(d0 - 2 * DAY, d0)}`
+      + ` / 収集時刻まで24時間 ${views(runAt - DAY, runAt)}`
+      + ` / 収集時刻まで48時間 ${views(runAt - 2 * DAY, runAt)}`
+      + ` / UTC前日0時〜収集時刻 ${views(d0 - DAY, runAt)}`
+      + ` / UTC前々日0時〜収集時刻 ${views(d0 - 2 * DAY, runAt)}`);
+  }
+
+  lines.forEach(line => writeLog('INFO', `[集計幅の診断] ${line}`));
+  SpreadsheetApp.getUi().alert('集計幅の診断', lines.join('\n'), SpreadsheetApp.getUi().ButtonSet.OK);
 }
 
 
@@ -2097,6 +2245,8 @@ function onOpen() {
     .addItem('アカウント全体のみ取得', 'collectAccountInsights')
     .addItem('当日フォロワー外リーチを補完', 'backfillTodayNonFollowerReach')
     .addItem('欠損日を補完（アカウント全体）', 'backfillAccountGaps')
+    .addItem('日次指標を取り直す（日付指定）', 'refetchAccountDays')
+    .addItem('集計幅の診断（読み取りのみ）', 'debugAccountWindows')
     .addSeparator()
     .addItem('リールサムネイル一括取得', 'backfillReelThumbnails')
     .addSeparator()
