@@ -359,13 +359,14 @@ function authorizeDrive() {
  * サムネイル画像をGoogle Driveに保存し、fileIdを返す
  * @param {string} mediaId - InstagramメディアID
  * @param {string} thumbnailUrl - サムネイルURL
+ * @param {string} [folderId] - 保存先フォルダ（省略時はリール用フォルダ）
  * @returns {string|null} DriveのfileId（失敗時はnull）
  */
-function saveThumbnail(mediaId, thumbnailUrl) {
+function saveThumbnail(mediaId, thumbnailUrl, folderId) {
   try {
     const blob = UrlFetchApp.fetch(thumbnailUrl, { muteHttpExceptions: true }).getBlob();
     blob.setName(mediaId + '.jpg');
-    const folder = DriveApp.getFolderById(THUMBNAIL_FOLDER_ID);
+    const folder = DriveApp.getFolderById(folderId || THUMBNAIL_FOLDER_ID);
     const file = folder.createFile(blob);
     file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
     return file.getId();
@@ -1262,6 +1263,49 @@ function pickHashtagImageUrl(post) {
   return '';
 }
 
+const HASHTAG_THUMBNAIL_FOLDER_NAME = 'hashtag_thumbnail';
+const HASHTAG_THUMBNAIL_PREFIX = 'hashtag_';
+
+/**
+ * ハッシュタグ用サムネイルの保存先フォルダIDを返す。
+ * 設定シート HASHTAG_THUMBNAIL_FOLDER_ID があればそれを使う。なければリール用フォルダと
+ * 同じ階層に「hashtag_thumbnail」を用意し（同名があれば再利用）、IDを設定シートに記録する。
+ */
+function getHashtagThumbnailFolderId() {
+  const configured = String(getSetting('HASHTAG_THUMBNAIL_FOLDER_ID') || '').trim();
+  if (configured) return configured;
+
+  const reelFolder = DriveApp.getFolderById(THUMBNAIL_FOLDER_ID);
+  const parents = reelFolder.getParents();
+  const parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+  const existing = parent.getFoldersByName(HASHTAG_THUMBNAIL_FOLDER_NAME);
+  const folder = existing.hasNext() ? existing.next() : parent.createFolder(HASHTAG_THUMBNAIL_FOLDER_NAME);
+
+  setSetting('HASHTAG_THUMBNAIL_FOLDER_ID', folder.getId());
+  writeLog('INFO', `ハッシュタグ用サムネイルフォルダを設定: ${folder.getName()}（${folder.getUrl()}）`);
+  return folder.getId();
+}
+
+/**
+ * リール用フォルダに保存済みのハッシュタグ画像を、ハッシュタグ用フォルダへ移す。
+ * 移動してもファイルIDと共有設定は変わらないので、シートのDriveIDはそのまま使える。
+ */
+function moveHashtagThumbnails(targetFolderId) {
+  if (targetFolderId === THUMBNAIL_FOLDER_ID) return 0;
+  const target = DriveApp.getFolderById(targetFolderId);
+  const files = DriveApp.getFolderById(THUMBNAIL_FOLDER_ID)
+    .searchFiles(`title contains '${HASHTAG_THUMBNAIL_PREFIX}'`);
+  let moved = 0;
+  while (files.hasNext()) {
+    const file = files.next();
+    if (file.getName().indexOf(HASHTAG_THUMBNAIL_PREFIX) !== 0) continue; // 前方一致のものだけ
+    file.moveTo(target);
+    moved++;
+  }
+  if (moved > 0) writeLog('INFO', `ハッシュタグ画像${moved}件をハッシュタグ用フォルダへ移動`);
+  return moved;
+}
+
 function collectHashtagMedia() {
   const startTime = new Date().getTime();
   const TIME_LIMIT_MS = 5 * 60 * 1000; // 5分で安全停止
@@ -1293,6 +1337,17 @@ function collectHashtagMedia() {
 
   // サムネイルをDriveに保存するか（画像URLは数日で失効するため既定は保存する。FALSEで無効化）
   const saveThumbs = String(getSetting('HASHTAG_SAVE_THUMBNAILS')).toUpperCase() !== 'FALSE';
+  let thumbFolderId = null;
+  if (saveThumbs) {
+    try {
+      thumbFolderId = getHashtagThumbnailFolderId();
+      moveHashtagThumbnails(thumbFolderId);
+    } catch (e) {
+      // フォルダの用意に失敗しても収集は続ける（従来どおりリール用フォルダに保存）
+      writeLog('WARN', `ハッシュタグ用フォルダの準備に失敗（リール用フォルダに保存します）: ${e.message}`);
+      thumbFolderId = null;
+    }
+  }
 
   let newCount = 0;
   let updatedCount = 0;
@@ -1340,7 +1395,8 @@ function collectHashtagMedia() {
       }
 
       const imageUrl = pickHashtagImageUrl(post);
-      const thumbId = saveThumbs && imageUrl ? (saveThumbnail('hashtag_' + post.id, imageUrl) || '') : '';
+      const thumbId = saveThumbs && imageUrl
+        ? (saveThumbnail(HASHTAG_THUMBNAIL_PREFIX + post.id, imageUrl, thumbFolderId) || '') : '';
 
       sheet.appendRow([
         new Date(),

@@ -70,6 +70,7 @@ GASのコードは `gas/Code.gs`。スプレッドシート「asostagram イン�
 
 「ハッシュタグ」シートに保存され、ダッシュボードの「ハッシュタグ」タブで候補・紹介済みの印を付けられる。
 画像は失効対策としてDriveに保存する（設定シートに `HASHTAG_SAVE_THUMBNAILS` = `FALSE` で無効化）。
+保存先はリール用フォルダと同じ階層の `hashtag_thumbnail` フォルダ（初回に自動作成し、IDを設定シートの `HASHTAG_THUMBNAIL_FOLDER_ID` に記録。別のフォルダを使う場合はこの値を書き換える）。
 
 ### 書き込みの保護（編集キー）
 
