@@ -1,0 +1,50 @@
+name: Deploy GAS
+
+# gas/ 配下を Apps Script へ反映する（clasp）。
+# 必要なもの（README「GASの自動反映」参照）:
+#   - リポジトリシークレット CLASPRC_JSON（`clasp login` で作られる ~/.clasprc.json の中身）
+#   - リポジトリシークレット GAS_SCRIPT_ID（Apps Script の「プロジェクトの設定」にあるスクリプトID）
+#   - gas/appsscript.json（`clasp pull` で取得した実物をコミットする）
+# どれかが欠けている間は何もせず成功で終わる。
+
+on:
+  push:
+    branches: [main]
+    paths: ['gas/**']
+  workflow_dispatch:
+
+env:
+  # ダッシュボードが参照しているWebアプリのデプロイID（/macros/s/<ここ>/exec）。
+  # 同じIDへ新バージョンを当てるので、URLは変わらない。
+  GAS_DEPLOYMENT_ID: AKfycbxsc_jxDYbCii17j3z4VQxWigMogJA9Evu4JtrX79VPU8FJDMTYIoyXYz1-ESL0dVfv6g
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+      GAS_SCRIPT_ID: ${{ secrets.GAS_SCRIPT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check prerequisites
+        id: pre
+        run: |
+          if [ -z "$CLASPRC_JSON" ] || [ -z "$GAS_SCRIPT_ID" ] || [ ! -f gas/appsscript.json ]; then
+            echo "clasp の準備が未完了のためスキップします（README「GASの自動反映」参照）"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.pre.outputs.ready == 'true'
+        with:
+          node-version: 20
+      - name: Push and deploy
+        if: steps.pre.outputs.ready == 'true'
+        working-directory: gas
+        run: |
+          npm install -g @google/clasp@2.4.2
+          printf '%s' "$CLASPRC_JSON" > ~/.clasprc.json
+          printf '{"scriptId":"%s","rootDir":"."}' "$GAS_SCRIPT_ID" > .clasp.json
+          clasp push -f
+          clasp deploy -i "$GAS_DEPLOYMENT_ID" -d "auto: ${GITHUB_SHA::7}"

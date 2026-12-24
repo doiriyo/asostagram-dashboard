@@ -21,6 +21,7 @@
 // 5. 設定           - APIトークン等の設定値
 // 6. ログ           - 実行ログ
 // 7. タイトル       - ダッシュボードからのカスタムタイトル
+// 8. ハッシュタグ   - 指定ハッシュタグの投稿（UGC紹介候補）。設定シートの HASHTAGS で指定
 //
 // 【2025年API変更対応メモ】
 // 投稿: impressions→views, engagement→total_interactions, plays→views
@@ -28,8 +29,19 @@
 // アカウント: profile_views/website_clicks廃止 → 新指標群へ移行
 //
 // 【トリガー設定】
-// - collectDailyAll()        → 毎日 7:00
-// - refreshAccessToken()     → 毎月1日
+// - collectDailyAll()        → 毎日 7:00（冒頭でトークンの有効性・期限を毎日点検しメール通知）
+// - refreshAccessToken()     → 毎月1日（無期限ページトークン運用なら実質点検のみ）
+// - collectHashtagMedia()    → 毎日 8:00（メニュー「ハッシュタグ収集トリガーを設定」で登録）
+//
+// 【ダッシュボードからの書き込み保護】
+// 設定シートに WRITE_KEY を入れると、タイトル保存などの書き込みに同じ合言葉が必要になる。
+// 空欄の間は従来どおり誰でも書き込める（移行用）。
+//
+// 【アクセストークン運用（2026年12月改訂）】
+// 長期ユーザートークン(60日)は fb_exchange_token を再実行しても期限が延びないため、
+// 月次の「更新」は成功ログが出ても実際には延命できていなかった。
+// → トークン再発行後に setupPermanentToken() を1回実行し、期限のない
+//   ページアクセストークンへ切り替えて運用する。
 // ============================================================
 
 
@@ -43,6 +55,7 @@ const SHEET_NAMES = {
   SETTINGS: '設定',
   LOG: 'ログ',
   TITLES: 'タイトル',
+  HASHTAG: 'ハッシュタグ',
 };
 
 const API_VERSION = 'v25.0';
@@ -72,6 +85,11 @@ const HEADERS = {
     'フォロー数', 'プロフィールアクティビティ', 'プロフィール訪問数', 'ナビゲーション',
     'メディアID', '最終更新',
     'リンククリック数',
+  ],
+  // 先頭6列は旧ハッシュタグ収集スクリプトと同じ並び（既存データをそのまま貼り付けられる）
+  HASHTAG: [
+    '取得日時', '投稿日時', 'メディアタイプ', 'URL', '画像URL', 'メディアID',
+    'ハッシュタグ', 'キャプション', 'いいね', 'コメント', 'サムネイルDriveID', 'ステータス',
   ],
   ACCOUNT: [
     '日付',
@@ -160,7 +178,7 @@ function callApi(endpoint, params = {}, options = {}) {
 
       if (code === 401 || (body.error && body.error.code === 190)) {
         writeLog('ERROR', `アクセストークン期限切れ: ${body.error?.message}`);
-        throw new Error('アクセストークンが期限切れです。refreshAccessToken()を実行してください。');
+        throw new Error('アクセストークンが期限切れ、または無効です。Metaで再発行し、メニューの「トークンを無期限化」を実行してください。');
       }
 
       if (code === 429) {
@@ -171,10 +189,12 @@ function callApi(endpoint, params = {}, options = {}) {
 
       // 再試行しても無駄なエラー（4xxクライアントエラー / is_transient:false）は即中断。
       // 例: crossposted_views をFB未連携リールで要求（subcode 2207086）等。
-      const nonRetryable = (code >= 400 && code < 500 && code !== 429)
+      // failFast: 呼び出し側が条件を変えて再試行する場合（同じ条件での再試行は無駄）
+      const nonRetryable = options.failFast
+        || (code >= 400 && code < 500 && code !== 429)
         || (body.error && body.error.is_transient === false);
       // optional指定（任意メトリクス）の想定内失敗はERROR扱いにせず静かに諦める
-      if (!options.optional) {
+      if (!options.optional && !options.failFast) {
         writeLog('ERROR', `API Error ${code}: ${JSON.stringify(body.error)}`);
       }
       if (nonRetryable || attempt === maxRetries) {
@@ -924,11 +944,229 @@ function backfillTodayNonFollowerReach() {
 
 
 // ══════════════════════════════════════════
+// メイン処理⑤：ハッシュタグ投稿の収集（UGC紹介候補）
+// ──────────────────────────────────────────
+// 設定シート HASHTAGS にカンマ区切りで指定（#は不要）。例: my_aso,阿蘇
+// recent_media（24時間以内の投稿）と top_media（人気投稿）を取得する。
+// ※ APIの制約: 投稿者のユーザー名は取得不可／7日間で検索できるのは30タグまで
+// ══════════════════════════════════════════
+
+const HASHTAG_MAX_PAGES = 6; // 1ページ最大25件（従来の50件×3ページと同じ約150件）
+const HASHTAG_STATUSES = ['', '候補', '紹介済み', '対象外'];
+
+function getHashtagList() {
+  return String(getSetting('HASHTAGS') || '')
+    .split(/[,、\s]+/)
+    .map(t => t.replace(/^[#＃]/, '').trim())
+    .filter(Boolean);
+}
+
+/** ハッシュタグ名→IDを取得（IDは不変なのでスクリプトプロパティに保存して再利用） */
+function getHashtagId(tagName) {
+  const props = PropertiesService.getScriptProperties();
+  const cacheKey = `HASHTAG_ID_${tagName}`;
+  const cached = props.getProperty(cacheKey);
+  if (cached) return cached;
+
+  const res = callApi('ig_hashtag_search', { user_id: getSetting('IG_USER_ID'), q: tagName });
+  const id = res.data && res.data.length > 0 ? res.data[0].id : null;
+  if (id) props.setProperty(cacheKey, id);
+  return id;
+}
+
+// ハッシュタグ検索は1回の要求量が多いと「Please reduce the amount of data」(500)で失敗する。
+// 軽い条件へ順に切り替えて再試行する（最後の2段はカルーセルの子画像を諦める）。
+const HASHTAG_FETCH_STEPS = [
+  { limit: 25, children: true },
+  { limit: 10, children: true },
+  { limit: 10, children: false },
+  { limit: 5, children: false },
+];
+const HASHTAG_FIELDS = 'id,caption,media_type,media_url,permalink,timestamp,like_count,comments_count';
+
+/** 指定エッジ（recent_media / top_media）の投稿をページ送りしながら取得 */
+function fetchHashtagMedia(hashtagId, edge, maxPages) {
+  const posts = [];
+  let after = null;
+  let step = 0; // 一度下げた条件は、以降のページでも維持する
+
+  for (let page = 0; page < maxPages; page++) {
+    let res = null;
+    while (res === null) {
+      const cfg = HASHTAG_FETCH_STEPS[step];
+      const params = {
+        user_id: getSetting('IG_USER_ID'),
+        fields: HASHTAG_FIELDS + (cfg.children ? ',children{media_type,media_url}' : ''),
+        limit: cfg.limit,
+      };
+      if (after) params.after = after;
+      try {
+        res = callApi(`${hashtagId}/${edge}`, params, { failFast: true });
+      } catch (e) {
+        const tooMuch = /reduce the amount of data/i.test(e.message);
+        if (!tooMuch || step === HASHTAG_FETCH_STEPS.length - 1) {
+          // 途中まで取れていれば、その分は捨てずに返す
+          if (posts.length > 0) {
+            writeLog('WARN', `ハッシュタグ ${edge}: ${page + 1}ページ目で中断（${e.message}）。取得済み${posts.length}件を保存します`);
+            return posts;
+          }
+          throw e;
+        }
+        step++;
+        const next = HASHTAG_FETCH_STEPS[step];
+        writeLog('INFO', `ハッシュタグ ${edge}: データ量超過のため条件を下げて再試行（${next.limit}件ずつ${next.children ? '' : '・カルーセル画像なし'}）`);
+        Utilities.sleep(2000);
+      }
+    }
+    if (res.data) posts.push(...res.data);
+    after = res.paging && res.paging.next && res.paging.cursors ? res.paging.cursors.after : null;
+    if (!after) break;
+    Utilities.sleep(2000);
+  }
+  return posts;
+}
+
+/** 一覧表示用の画像URL（カルーセルは1枚目、動画はURLなし） */
+function pickHashtagImageUrl(post) {
+  if (post.media_type === 'IMAGE') return post.media_url || '';
+  if (post.media_type === 'CAROUSEL_ALBUM' && post.children && post.children.data) {
+    const firstImage = post.children.data.find(c => c.media_type === 'IMAGE' && c.media_url);
+    return firstImage ? firstImage.media_url : '';
+  }
+  return '';
+}
+
+function collectHashtagMedia() {
+  const startTime = new Date().getTime();
+  const TIME_LIMIT_MS = 5 * 60 * 1000; // 5分で安全停止
+
+  const tags = getHashtagList();
+  if (tags.length === 0) {
+    writeLog('INFO', 'ハッシュタグ: 設定シートの HASHTAGS が空のためスキップ');
+    return;
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAMES.HASHTAG);
+  if (!sheet) sheet = ss.insertSheet(SHEET_NAMES.HASHTAG);
+  if (sheet.getLastRow() === 0) sheet.appendRow(HEADERS.HASHTAG);
+  ensureColumns(sheet, HEADERS.HASHTAG);
+
+  const COL = {};
+  HEADERS.HASHTAG.forEach((h, i) => { COL[h] = i + 1; }); // 1-based
+
+  // メディアIDは17桁以上あり、数値として入ると丸められるため列ごと書式なしテキストにする
+  sheet.getRange(1, COL['メディアID'], sheet.getMaxRows(), 1).setNumberFormat('@');
+
+  // 既存行: 投稿URL → 行番号（旧スクリプト由来の行はIDが丸められているため、URLで重複判定する）
+  const rowByUrl = {};
+  if (sheet.getLastRow() >= 2) {
+    const urls = sheet.getRange(2, COL['URL'], sheet.getLastRow() - 1, 1).getDisplayValues();
+    urls.forEach((r, i) => { if (r[0]) rowByUrl[r[0]] = i + 2; });
+  }
+
+  // サムネイルをDriveに保存するか（画像URLは数日で失効するため既定は保存する。FALSEで無効化）
+  const saveThumbs = String(getSetting('HASHTAG_SAVE_THUMBNAILS')).toUpperCase() !== 'FALSE';
+
+  let newCount = 0;
+  let updatedCount = 0;
+  let timedOut = false;
+
+  for (const tag of tags) {
+    if (timedOut) break;
+    let posts = [];
+    try {
+      const hashtagId = getHashtagId(tag);
+      if (!hashtagId) {
+        writeLog('WARN', `ハッシュタグ: #${tag} のIDが見つかりません`);
+        continue;
+      }
+      for (const [edge, pages] of [['recent_media', HASHTAG_MAX_PAGES], ['top_media', 1]]) {
+        try {
+          posts = posts.concat(fetchHashtagMedia(hashtagId, edge, pages));
+        } catch (e) {
+          writeLog('ERROR', `ハッシュタグ #${tag} ${edge}: ${e.message}`);
+        }
+      }
+    } catch (e) {
+      writeLog('ERROR', `ハッシュタグ #${tag}: ${e.message}`);
+      continue;
+    }
+
+    // 古い順に追記する。recent と top の重複は1件にまとめる
+    const seen = {};
+    posts = posts.filter(p => (seen[p.id] ? false : (seen[p.id] = true)));
+    posts.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+
+    for (const post of posts) {
+      if (new Date().getTime() - startTime > TIME_LIMIT_MS) {
+        timedOut = true;
+        break;
+      }
+
+      const existingRow = post.permalink ? rowByUrl[post.permalink] : null;
+      if (existingRow) {
+        // 既存: いいね・コメント数だけ最新化（ステータス等の手入力は触らない）
+        sheet.getRange(existingRow, COL['いいね'], 1, 2)
+          .setValues([[post.like_count || 0, post.comments_count || 0]]);
+        updatedCount++;
+        continue;
+      }
+
+      const imageUrl = pickHashtagImageUrl(post);
+      const thumbId = saveThumbs && imageUrl ? (saveThumbnail('hashtag_' + post.id, imageUrl) || '') : '';
+
+      sheet.appendRow([
+        new Date(),
+        new Date(post.timestamp),
+        post.media_type || '',
+        post.permalink || '',
+        imageUrl,
+        String(post.id),
+        tag,
+        sanitizeCellText((post.caption || '').substring(0, 300)),
+        post.like_count || 0,
+        post.comments_count || 0,
+        thumbId,
+        '',
+      ]);
+      if (post.permalink) rowByUrl[post.permalink] = sheet.getLastRow();
+      newCount++;
+    }
+  }
+
+  writeLog(timedOut ? 'WARN' : 'INFO',
+    `ハッシュタグ: 新規${newCount}件, 更新${updatedCount}件（${tags.map(t => '#' + t).join(' ')}）`
+    + (timedOut ? ' ※時間制限のため途中で停止。再実行で続きを取得します' : ''));
+}
+
+/** ハッシュタグ収集の日次トリガー（毎日8時）を登録する。登録済みなら何もしない */
+function installHashtagTrigger() {
+  const ui = SpreadsheetApp.getUi();
+  const exists = ScriptApp.getProjectTriggers()
+    .some(t => t.getHandlerFunction() === 'collectHashtagMedia');
+  if (exists) {
+    ui.alert('ハッシュタグ収集トリガー', 'すでに登録されています。', ui.ButtonSet.OK);
+    return;
+  }
+  ScriptApp.newTrigger('collectHashtagMedia').timeBased().everyDays(1).atHour(8).create();
+  writeLog('INFO', 'ハッシュタグ収集トリガーを登録（毎日8時台）');
+  ui.alert('ハッシュタグ収集トリガー', '毎日8時台に実行するトリガーを登録しました。', ui.ButtonSet.OK);
+}
+
+
+// ══════════════════════════════════════════
 // 一括実行（日次トリガー用）
 // ══════════════════════════════════════════
 
 function collectDailyAll() {
-  writeLog('INFO', '=== 日次一括収集 開始 ===');
+  writeLog('INFO', '【日次一括収集】開始');
+
+  // トークンが無効なら各収集を回さず、通知して終了（無駄なAPIエラーの連発を防ぐ）
+  if (!checkTokenHealth()) {
+    writeLog('ERROR', 'アクセストークンが無効のため、本日の収集を中止しました');
+    return;
+  }
 
   try { collectAccountInsights(); } catch (e) { writeLog('ERROR', `アカウント全体: ${e.message}`); }
   try { collectFeedInsights(); } catch (e) { writeLog('ERROR', `通常投稿: ${e.message}`); }
@@ -936,7 +1174,7 @@ function collectDailyAll() {
   try { collectStoriesInsights(); } catch (e) { writeLog('ERROR', `ストーリーズ: ${e.message}`); }
   try { backfillReelThumbnails(); } catch (e) { writeLog('ERROR', `サムネイルバックフィル: ${e.message}`); }
 
-  writeLog('INFO', '=== 日次一括収集 完了 ===');
+  writeLog('INFO', '【日次一括収集】完了');
 }
 
 
@@ -944,51 +1182,220 @@ function collectDailyAll() {
 // アクセストークン更新
 // ══════════════════════════════════════════
 
+const TOKEN_WARN_DAYS = [14, 7, 3, 2, 1, 0]; // 期限の何日前に通知するか
+
+/**
+ * debug_token でトークンの実際の状態（種別・有効性・期限）を取得する。
+ * 期限は expires_in ではなくここで得られる expires_at を正とする。
+ */
+function inspectToken(token) {
+  const appId = getSetting('APP_ID');
+  const appSecret = getSetting('APP_SECRET');
+  if (!token || !appId || !appSecret) {
+    throw new Error('ACCESS_TOKEN / APP_ID / APP_SECRET のいずれかが設定されていません');
+  }
+  const url = `${API_BASE}/debug_token`
+    + `?input_token=${encodeURIComponent(token)}`
+    + `&access_token=${encodeURIComponent(appId + '|' + appSecret)}`;
+  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const body = JSON.parse(response.getContentText());
+  if (!body.data) {
+    throw new Error(`debug_token失敗: ${body.error?.message || 'HTTP ' + response.getResponseCode()}`);
+  }
+  return body.data;
+}
+
+function formatTokenTime(unixSec) {
+  if (!unixSec) return '無期限';
+  return Utilities.formatDate(new Date(unixSec * 1000), 'Asia/Tokyo', 'yyyy/MM/dd HH:mm');
+}
+
+/**
+ * 長期ユーザートークンへの交換（短期→長期のみ有効。長期→長期では期限は延びない）
+ */
+function exchangeForLongLivedToken(token) {
+  const url = `${API_BASE}/oauth/access_token`
+    + `?grant_type=fb_exchange_token`
+    + `&client_id=${encodeURIComponent(getSetting('APP_ID'))}`
+    + `&client_secret=${encodeURIComponent(getSetting('APP_SECRET'))}`
+    + `&fb_exchange_token=${encodeURIComponent(token)}`;
+  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const body = JSON.parse(response.getContentText());
+  if (!body.access_token) {
+    throw new Error(`トークン交換失敗: ${body.error?.message || '不明なエラー'}`);
+  }
+  return body.access_token;
+}
+
+/**
+ * トークンの健全性チェック（日次トリガーの冒頭で実行）
+ * - 実際の期限を設定シートに記録
+ * - 無効 / 期限間近ならメール通知
+ * @return {boolean} トークンが有効なら true（状態を確認できなかった場合も収集は止めず true）
+ */
+function checkTokenHealth() {
+  let info;
+  try {
+    info = inspectToken(getSetting('ACCESS_TOKEN'));
+  } catch (e) {
+    writeLog('WARN', `トークン状態を確認できませんでした: ${e.message}`);
+    return true;
+  }
+
+  setSetting('TOKEN_TYPE', info.type || '');
+  setSetting('TOKEN_EXPIRES', formatTokenTime(info.expires_at));
+  setSetting('DATA_ACCESS_EXPIRES', formatTokenTime(info.data_access_expires_at));
+  setSetting('TOKEN_CHECKED', new Date().toISOString());
+
+  if (!info.is_valid) {
+    const reason = info.error?.message || '期限切れ、または無効化されています';
+    writeLog('ERROR', `アクセストークンが無効です: ${reason}`);
+    notifyTokenError(
+      '【asostagram】アクセストークンが無効です（収集停止中）',
+      `アクセストークンが無効のため、インサイトの自動収集が止まっています。\n\n理由: ${reason}`
+    );
+    return false;
+  }
+
+  const nowSec = Date.now() / 1000;
+  const checks = [
+    ['アクセストークン', info.expires_at],
+    ['データアクセス権限', info.data_access_expires_at],
+  ];
+  for (const [label, expiresAt] of checks) {
+    if (!expiresAt) continue; // 0 = 無期限
+    const daysLeft = Math.floor((expiresAt - nowSec) / 86400);
+    if (daysLeft <= TOKEN_WARN_DAYS[0]) {
+      writeLog('WARN', `${label}の期限まで残り${daysLeft}日（${formatTokenTime(expiresAt)}）`);
+    }
+    if (TOKEN_WARN_DAYS.includes(daysLeft)) {
+      notifyTokenError(
+        `【asostagram】${label}の期限まで残り${daysLeft}日です`,
+        `${label}が ${formatTokenTime(expiresAt)} に期限切れになります。\n期限を過ぎるとインサイトの自動収集が止まります。`
+      );
+    }
+  }
+  return true;
+}
+
+/**
+ * 月次トリガー / メニュー用。
+ * 無期限のページトークンなら点検のみ。ユーザートークンの場合は交換を試み、
+ * 「実際に期限が延びたか」を debug_token で確かめてから結果を記録する。
+ */
 function refreshAccessToken() {
   try {
     const currentToken = getSetting('ACCESS_TOKEN');
-    const appId = getSetting('APP_ID');
-    const appSecret = getSetting('APP_SECRET');
+    const before = inspectToken(currentToken);
 
-    if (!currentToken || !appId || !appSecret) {
-      writeLog('ERROR', 'トークン更新に必要な設定が不足しています');
+    if (before.is_valid && before.type === 'PAGE' && !before.expires_at) {
+      writeLog('INFO', '無期限のページトークンで運用中のため、更新は不要です');
+      checkTokenHealth();
+      return;
+    }
+    if (!before.is_valid) {
+      checkTokenHealth(); // 無効通知はこちらで送る
       return;
     }
 
-    const url = `https://graph.facebook.com/${API_VERSION}/oauth/access_token`
-      + `?grant_type=fb_exchange_token`
-      + `&client_id=${appId}`
-      + `&client_secret=${appSecret}`
-      + `&fb_exchange_token=${currentToken}`;
+    const newToken = exchangeForLongLivedToken(currentToken);
+    const after = inspectToken(newToken);
+    setSetting('ACCESS_TOKEN', newToken);
+    setSetting('TOKEN_UPDATED', new Date().toISOString());
 
-    const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-    const body = JSON.parse(response.getContentText());
-
-    if (body.access_token) {
-      setSetting('ACCESS_TOKEN', body.access_token);
-      setSetting('TOKEN_UPDATED', new Date().toISOString());
-      writeLog('INFO', `アクセストークン更新成功。有効期限: ${body.expires_in}秒`);
+    if (after.expires_at && before.expires_at && after.expires_at <= before.expires_at) {
+      writeLog('WARN', `トークンを交換しましたが期限は延びていません（${formatTokenTime(after.expires_at)}）。`
+        + 'メニューの「トークンを無期限化」を実行してください。');
     } else {
-      writeLog('ERROR', `トークン更新失敗: ${JSON.stringify(body.error)}`);
-      notifyTokenError(body.error?.message || '不明なエラー');
+      writeLog('INFO', `アクセストークン更新成功。有効期限: ${formatTokenTime(after.expires_at)}`);
     }
+    checkTokenHealth();
   } catch (e) {
     writeLog('ERROR', `refreshAccessToken失敗: ${e.message}`);
-    notifyTokenError(e.message);
+    notifyTokenError('【asostagram】アクセストークンの更新に失敗しました', `エラー内容: ${e.message}`);
   }
 }
 
-function notifyTokenError(errorMessage) {
+/**
+ * トークン再発行後に1回だけ実行する。
+ * 設定シートの ACCESS_TOKEN（Metaで発行したユーザートークン）から、
+ * 期限のないページアクセストークンを取得して差し替える。
+ *   ユーザートークン(短期/長期) → 長期ユーザートークン → ページトークン(無期限)
+ */
+function setupPermanentToken() {
+  const ui = SpreadsheetApp.getUi();
+  try {
+    const igUserId = String(getSetting('IG_USER_ID')).trim();
+    const currentToken = getSetting('ACCESS_TOKEN');
+    const info = inspectToken(currentToken);
+
+    if (!info.is_valid) {
+      throw new Error('現在のACCESS_TOKENは無効です。Metaで再発行したトークンを設定シートに貼り付けてから実行してください。');
+    }
+    if (info.type === 'PAGE' && !info.expires_at) {
+      checkTokenHealth();
+      ui.alert('トークンの無期限化', 'すでに無期限のページトークンで運用中です。', ui.ButtonSet.OK);
+      return;
+    }
+
+    const longToken = exchangeForLongLivedToken(currentToken);
+
+    const pagesUrl = `${API_BASE}/me/accounts`
+      + `?fields=${encodeURIComponent('id,name,access_token,instagram_business_account')}`
+      + `&limit=100&access_token=${encodeURIComponent(longToken)}`;
+    const pagesBody = JSON.parse(UrlFetchApp.fetch(pagesUrl, { muteHttpExceptions: true }).getContentText());
+    if (!pagesBody.data) {
+      throw new Error(`ページ一覧の取得に失敗: ${pagesBody.error?.message || '不明なエラー'}`);
+    }
+    const page = pagesBody.data.find(p =>
+      p.instagram_business_account && String(p.instagram_business_account.id) === igUserId);
+    if (!page || !page.access_token) {
+      const names = pagesBody.data.map(p => p.name).join(', ') || 'なし';
+      throw new Error(`IG_USER_ID(${igUserId})に連携したFacebookページが見つかりません。`
+        + `取得できたページ: ${names}。トークン発行時に pages_show_list / pages_read_engagement と対象ページを許可してください。`);
+    }
+
+    // 保存前に、ページトークンで実際にInstagramへアクセスできることを確かめる
+    const pageInfo = inspectToken(page.access_token);
+    const testUrl = `${API_BASE}/${igUserId}?fields=username&access_token=${encodeURIComponent(page.access_token)}`;
+    const testRes = UrlFetchApp.fetch(testUrl, { muteHttpExceptions: true });
+    const testBody = JSON.parse(testRes.getContentText());
+    if (testRes.getResponseCode() !== 200) {
+      throw new Error(`ページトークンでの接続テストに失敗: ${testBody.error?.message || 'HTTP ' + testRes.getResponseCode()}`);
+    }
+
+    setSetting('ACCESS_TOKEN', page.access_token);
+    setSetting('TOKEN_UPDATED', new Date().toISOString());
+    checkTokenHealth();
+
+    const expiry = formatTokenTime(pageInfo.expires_at);
+    writeLog('INFO', `ページトークンへ切替完了: ${page.name} / @${testBody.username} / 有効期限: ${expiry}`);
+    ui.alert('トークンの無期限化',
+      `ページ「${page.name}」のトークンに切り替えました。\n\n`
+      + `接続確認: @${testBody.username}\n有効期限: ${expiry}\n`
+      + `データアクセス期限: ${formatTokenTime(pageInfo.data_access_expires_at)}`,
+      ui.ButtonSet.OK);
+  } catch (e) {
+    writeLog('ERROR', `setupPermanentToken失敗: ${e.message}`);
+    ui.alert('トークンの無期限化に失敗', e.message, ui.ButtonSet.OK);
+  }
+}
+
+function notifyTokenError(subject, detail) {
   const email = getSetting('NOTIFY_EMAIL');
   if (!email) return;
-  MailApp.sendEmail({
-    to: email,
-    subject: '【asostagram】アクセストークンの更新に失敗しました',
-    body: `asostagramインサイト自動集計のアクセストークン更新に失敗しました。\n\n`
-      + `エラー内容: ${errorMessage}\n\n`
-      + `対応: Meta Business Suiteでトークンを再発行し、設定シートのACCESS_TOKENを更新してください。\n\n`
-      + `スプレッドシート: ${SpreadsheetApp.getActiveSpreadsheet().getUrl()}`,
-  });
+  try {
+    MailApp.sendEmail({
+      to: email,
+      subject: subject,
+      body: `${detail}\n\n`
+        + `対応: Metaでトークンを再発行して設定シートのACCESS_TOKENに貼り付け、\n`
+        + `メニュー「📊 asostagram → トークンを無期限化（再発行後に実行）」を実行してください。\n\n`
+        + `スプレッドシート: ${SpreadsheetApp.getActiveSpreadsheet().getUrl()}`,
+    });
+  } catch (e) {
+    writeLog('WARN', `通知メールの送信に失敗: ${e.message}`);
+  }
 }
 
 
@@ -1015,6 +1422,8 @@ function initialSetup() {
       ['APP_SECRET', '（MetaアプリのApp Secret）'],
       ['NOTIFY_EMAIL', '（トークンエラー通知先メールアドレス）'],
       ['TOKEN_UPDATED', ''],
+      ['HASHTAGS', '（収集するハッシュタグ。#なし・カンマ区切り）'],
+      ['WRITE_KEY', ''],
     ];
     settingsSheet.getRange(1, 1, settings.length, 2).setValues(settings);
     settingsSheet.setColumnWidth(1, 200);
@@ -1169,11 +1578,9 @@ function doGet(e) {
   let result;
 
   try {
-    // タイトル保存（GETベース: CORSプリフライト回避のため）
-    if (e.parameter.action === 'setTitle' && e.parameter.key) {
-      result = saveTitleData(ss, e.parameter.key, e.parameter.title || '');
-    } else if (e.parameter.action === 'setReelFollowers' && e.parameter.mediaId) {
-      result = saveReelFollowers(ss, e.parameter.mediaId, e.parameter.value || '0');
+    // 書き込み系（GETベース: CORSプリフライト回避のため）
+    if (e.parameter.action) {
+      result = handleWriteAction(ss, e.parameter);
     } else {
       switch (type) {
         case 'all': result = getAllData(ss, from); break;
@@ -1181,9 +1588,10 @@ function doGet(e) {
         case 'feed': result = getSheetData(ss, SHEET_NAMES.FEED, from); break;
         case 'reels': result = getSheetData(ss, SHEET_NAMES.REELS, from); break;
         case 'stories': result = getSheetData(ss, SHEET_NAMES.STORIES, from); break;
+        case 'hashtag': result = getHashtagData(ss); break;
         case 'titles': result = getTitlesData(ss); break;
         case 'summary': result = getSummaryData(ss, from); break;
-        default: result = { error: 'Unknown type. Use: all, account, feed, reels, stories, titles, summary' };
+        default: result = { error: 'Unknown type. Use: all, account, feed, reels, stories, hashtag, titles, summary' };
       }
     }
   } catch (err) {
@@ -1194,36 +1602,83 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  let result;
   try {
     const body = JSON.parse(e.postData.contents);
-    if (body.action === 'setTitle') {
-      const ss = SpreadsheetApp.getActiveSpreadsheet();
-      let sheet = ss.getSheetByName(SHEET_NAMES.TITLES);
-      if (!sheet) {
-        sheet = ss.insertSheet(SHEET_NAMES.TITLES);
-        sheet.appendRow(['キー', 'タイトル']);
-      }
-      const data = sheet.getDataRange().getValues();
-      let found = false;
-      for (let i = 1; i < data.length; i++) {
-        if (data[i][0] === body.key) {
-          sheet.getRange(i + 1, 2).setValue(body.title);
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        sheet.appendRow([body.key, body.title]);
-      }
-      return ContentService.createTextOutput(JSON.stringify({ success: true }))
-        .setMimeType(ContentService.MimeType.JSON);
-    }
-    return ContentService.createTextOutput(JSON.stringify({ error: 'Unknown action' }))
-      .setMimeType(ContentService.MimeType.JSON);
+    result = handleWriteAction(SpreadsheetApp.getActiveSpreadsheet(), body);
   } catch (err) {
-    return ContentService.createTextOutput(JSON.stringify({ error: err.message }))
-      .setMimeType(ContentService.MimeType.JSON);
+    result = { error: err.message };
   }
+  return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * ダッシュボードからの書き込みを一手に受ける。
+ * 設定シートに WRITE_KEY があれば、同じ合言葉（パラメータ wk）を必須にする。
+ */
+function handleWriteAction(ss, p) {
+  const writeKey = String(getSetting('WRITE_KEY') || '').trim();
+  if (writeKey && String(p.wk || '') !== writeKey) {
+    return { error: 'unauthorized', message: '編集キーが正しくありません' };
+  }
+
+  switch (p.action) {
+    case 'checkKey':
+      return { success: true, protected: !!writeKey };
+    case 'setTitle':
+      if (!p.key) return { error: 'key が必要です' };
+      return saveTitleData(ss, String(p.key).substring(0, 300), String(p.title || '').substring(0, 200));
+    case 'setReelFollowers': {
+      const value = Number(p.value);
+      if (!p.mediaId || !/^\d{5,25}$/.test(String(p.mediaId))) return { error: 'mediaId が不正です' };
+      if (!Number.isInteger(value) || value < 0 || value > 100000000) return { error: 'value が不正です' };
+      return saveReelFollowers(ss, p.mediaId, value);
+    }
+    case 'setHashtagStatus': {
+      const status = String(p.status || '');
+      if (!/^https:\/\/www\.instagram\.com\/[\w\-\/.]+$/.test(String(p.url || ''))) return { error: 'url が不正です' };
+      if (!HASHTAG_STATUSES.includes(status)) return { error: 'status が不正です' };
+      return saveHashtagStatus(ss, String(p.url), status);
+    }
+    default:
+      return { error: 'Unknown action' };
+  }
+}
+
+/**
+ * 外部から届いた文字列をセルに書く前の無害化。
+ * 先頭が = + - @ の文字列はシート上で数式として実行されうるため、全角に置き換える。
+ */
+function sanitizeCellText(text) {
+  const map = { '=': '＝', '+': '＋', '-': '－', '@': '＠' };
+  return String(text).replace(/^\s*[=+\-@]/, m => map[m.trim()]);
+}
+
+function getHashtagData(ss) {
+  const result = getSheetData(ss, SHEET_NAMES.HASHTAG, '');
+  // 17桁のメディアIDはJSONの数値にすると丸められるため、必ず文字列で返す
+  const sheet = ss.getSheetByName(SHEET_NAMES.HASHTAG);
+  if (sheet && result.data.length > 0) {
+    const idCol = HEADERS.HASHTAG.indexOf('メディアID') + 1;
+    const ids = sheet.getRange(2, idCol, result.data.length, 1).getDisplayValues();
+    result.data.forEach((row, i) => { row['メディアID'] = ids[i][0]; });
+  }
+  return result;
+}
+
+function saveHashtagStatus(ss, url, status) {
+  const sheet = ss.getSheetByName(SHEET_NAMES.HASHTAG);
+  if (!sheet || sheet.getLastRow() < 2) return { error: 'ハッシュタグシートが見つかりません' };
+  const urlCol = HEADERS.HASHTAG.indexOf('URL') + 1;
+  const statusCol = HEADERS.HASHTAG.indexOf('ステータス') + 1;
+  const urls = sheet.getRange(2, urlCol, sheet.getLastRow() - 1, 1).getDisplayValues();
+  for (let i = 0; i < urls.length; i++) {
+    if (urls[i][0] === url) {
+      sheet.getRange(i + 2, statusCol).setValue(status);
+      return { success: true };
+    }
+  }
+  return { error: '投稿が見つかりません' };
 }
 
 function getAllData(ss, from) {
@@ -1243,9 +1698,12 @@ function getSheetData(ss, sheetName, from) {
   const data = sheet.getDataRange().getValues();
   const headers = data[0];
   const rows = [];
+  // from（YYYY-MM-DD）以降だけ返す。日付として解釈できない場合は絞り込まない
+  const fromDate = from ? new Date(from) : null;
+  const fromTime = fromDate && !isNaN(fromDate.getTime()) ? fromDate.getTime() : null;
   for (let i = 1; i < data.length; i++) {
-    const dateStr = data[i][0];
-    if (from && dateStr < from) continue;
+    const rowDate = data[i][0];
+    if (fromTime !== null && rowDate instanceof Date && rowDate.getTime() < fromTime) continue;
     const row = {};
     for (let j = 0; j < headers.length; j++) {
       row[headers[j]] = data[i][j];
@@ -1261,6 +1719,7 @@ function saveTitleData(ss, key, title) {
     sheet = ss.insertSheet(SHEET_NAMES.TITLES);
     sheet.appendRow(['キー', 'タイトル']);
   }
+  title = sanitizeCellText(title);
   const data = sheet.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === key) {
@@ -1268,7 +1727,7 @@ function saveTitleData(ss, key, title) {
       return { success: true, updated: true };
     }
   }
-  sheet.appendRow([key, title]);
+  sheet.appendRow([sanitizeCellText(key), title]);
   return { success: true, created: true };
 }
 
@@ -1358,6 +1817,11 @@ function onOpen() {
     .addSeparator()
     .addItem('リールサムネイル一括取得', 'backfillReelThumbnails')
     .addSeparator()
+    .addItem('ハッシュタグ投稿を今すぐ取得', 'collectHashtagMedia')
+    .addItem('ハッシュタグ収集トリガーを設定', 'installHashtagTrigger')
+    .addSeparator()
+    .addItem('トークンを無期限化（再発行後に実行）', 'setupPermanentToken')
+    .addItem('トークンの状態を確認', 'checkTokenHealth')
     .addItem('アクセストークンを更新', 'refreshAccessToken')
     .addToUi();
 }
