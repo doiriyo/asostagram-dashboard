@@ -189,10 +189,12 @@ function callApi(endpoint, params = {}, options = {}) {
 
       // 再試行しても無駄なエラー（4xxクライアントエラー / is_transient:false）は即中断。
       // 例: crossposted_views をFB未連携リールで要求（subcode 2207086）等。
-      const nonRetryable = (code >= 400 && code < 500 && code !== 429)
+      // failFast: 呼び出し側が条件を変えて再試行する場合（同じ条件での再試行は無駄）
+      const nonRetryable = options.failFast
+        || (code >= 400 && code < 500 && code !== 429)
         || (body.error && body.error.is_transient === false);
       // optional指定（任意メトリクス）の想定内失敗はERROR扱いにせず静かに諦める
-      if (!options.optional) {
+      if (!options.optional && !options.failFast) {
         writeLog('ERROR', `API Error ${code}: ${JSON.stringify(body.error)}`);
       }
       if (nonRetryable || attempt === maxRetries) {
@@ -949,7 +951,7 @@ function backfillTodayNonFollowerReach() {
 // ※ APIの制約: 投稿者のユーザー名は取得不可／7日間で検索できるのは30タグまで
 // ══════════════════════════════════════════
 
-const HASHTAG_MAX_PAGES = 3;
+const HASHTAG_MAX_PAGES = 6; // 1ページ最大25件（従来の50件×3ページと同じ約150件）
 const HASHTAG_STATUSES = ['', '候補', '紹介済み', '対象外'];
 
 function getHashtagList() {
@@ -972,18 +974,50 @@ function getHashtagId(tagName) {
   return id;
 }
 
+// ハッシュタグ検索は1回の要求量が多いと「Please reduce the amount of data」(500)で失敗する。
+// 軽い条件へ順に切り替えて再試行する（最後の2段はカルーセルの子画像を諦める）。
+const HASHTAG_FETCH_STEPS = [
+  { limit: 25, children: true },
+  { limit: 10, children: true },
+  { limit: 10, children: false },
+  { limit: 5, children: false },
+];
+const HASHTAG_FIELDS = 'id,caption,media_type,media_url,permalink,timestamp,like_count,comments_count';
+
 /** 指定エッジ（recent_media / top_media）の投稿をページ送りしながら取得 */
 function fetchHashtagMedia(hashtagId, edge, maxPages) {
   const posts = [];
   let after = null;
+  let step = 0; // 一度下げた条件は、以降のページでも維持する
+
   for (let page = 0; page < maxPages; page++) {
-    const params = {
-      user_id: getSetting('IG_USER_ID'),
-      fields: 'id,caption,media_type,media_url,permalink,timestamp,like_count,comments_count,children{media_type,media_url}',
-      limit: 50,
-    };
-    if (after) params.after = after;
-    const res = callApi(`${hashtagId}/${edge}`, params);
+    let res = null;
+    while (res === null) {
+      const cfg = HASHTAG_FETCH_STEPS[step];
+      const params = {
+        user_id: getSetting('IG_USER_ID'),
+        fields: HASHTAG_FIELDS + (cfg.children ? ',children{media_type,media_url}' : ''),
+        limit: cfg.limit,
+      };
+      if (after) params.after = after;
+      try {
+        res = callApi(`${hashtagId}/${edge}`, params, { failFast: true });
+      } catch (e) {
+        const tooMuch = /reduce the amount of data/i.test(e.message);
+        if (!tooMuch || step === HASHTAG_FETCH_STEPS.length - 1) {
+          // 途中まで取れていれば、その分は捨てずに返す
+          if (posts.length > 0) {
+            writeLog('WARN', `ハッシュタグ ${edge}: ${page + 1}ページ目で中断（${e.message}）。取得済み${posts.length}件を保存します`);
+            return posts;
+          }
+          throw e;
+        }
+        step++;
+        const next = HASHTAG_FETCH_STEPS[step];
+        writeLog('INFO', `ハッシュタグ ${edge}: データ量超過のため条件を下げて再試行（${next.limit}件ずつ${next.children ? '' : '・カルーセル画像なし'}）`);
+        Utilities.sleep(2000);
+      }
+    }
     if (res.data) posts.push(...res.data);
     after = res.paging && res.paging.next && res.paging.cursors ? res.paging.cursors.after : null;
     if (!after) break;
@@ -1047,8 +1081,13 @@ function collectHashtagMedia() {
         writeLog('WARN', `ハッシュタグ: #${tag} のIDが見つかりません`);
         continue;
       }
-      posts = fetchHashtagMedia(hashtagId, 'recent_media', HASHTAG_MAX_PAGES)
-        .concat(fetchHashtagMedia(hashtagId, 'top_media', 1));
+      for (const [edge, pages] of [['recent_media', HASHTAG_MAX_PAGES], ['top_media', 1]]) {
+        try {
+          posts = posts.concat(fetchHashtagMedia(hashtagId, edge, pages));
+        } catch (e) {
+          writeLog('ERROR', `ハッシュタグ #${tag} ${edge}: ${e.message}`);
+        }
+      }
     } catch (e) {
       writeLog('ERROR', `ハッシュタグ #${tag}: ${e.message}`);
       continue;
