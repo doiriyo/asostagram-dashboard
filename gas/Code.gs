@@ -944,6 +944,232 @@ function backfillTodayNonFollowerReach() {
 
 
 // ══════════════════════════════════════════
+// 欠損日の補完（アカウント全体）
+// ──────────────────────────────────────────
+// 収集が止まっていた日の行を、APIから期間指定で取り直して挿入する。
+// ・日次指標（閲覧数〜リポスト数、フォロワー内外リーチ）: APIから再取得
+// ・フォロワー数: 過去日の値はAPIで取得できないため、前後の実測値から按分した推定値
+// ・フォロワー属性（都市/国/性別年齢）: 過去時点の値は取得できないため空欄
+// 欠損直後の行（復旧日の行）は定時外に収集され集計時間が短いことが多いので、日次指標を取り直す。
+// 書き込み前に内容を確認ダイアログで表示する。
+// ══════════════════════════════════════════
+
+const ACCOUNT_DAY_METRICS = {
+  views: '閲覧数',
+  accounts_engaged: 'アクションを実行したアカウント',
+  total_interactions: 'インタラクション数',
+  likes: 'いいね数',
+  comments: 'コメント数',
+  saves: '保存数',
+  shares: 'シェア数',
+  profile_links_taps: 'プロフィールリンクタップ',
+  follows_and_unfollows: 'フォロー/アンフォロー',
+  reposts: 'リポスト数',
+};
+const BACKFILL_MAX_DAYS_AGO = 28; // APIが期間指定で返せる範囲の内側に収める
+
+/** 'yyyy/M/d' → その日のUTC 0時のミリ秒（日付の差分計算用。時差の影響を受けない） */
+function parseSheetDate(str) {
+  const m = String(str).match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null;
+}
+function formatSheetDate(utcMs) {
+  const d = new Date(utcMs);
+  return `${d.getUTCFullYear()}/${d.getUTCMonth() + 1}/${d.getUTCDate()}`;
+}
+
+/**
+ * 日付列（表示文字列の配列、古い順）から欠損区間を見つける。
+ * @return {Array<{beforeIndex:number, afterIndex:number, missing:number[]}>} missing はUTCミリ秒
+ */
+function findAccountGaps(dateStrings) {
+  const DAY = 86400000;
+  const gaps = [];
+  for (let i = 1; i < dateStrings.length; i++) {
+    const prev = parseSheetDate(dateStrings[i - 1]);
+    const curr = parseSheetDate(dateStrings[i]);
+    if (prev === null || curr === null) continue;
+    const diff = Math.round((curr - prev) / DAY);
+    if (diff <= 1) continue;
+    const missing = [];
+    for (let k = 1; k < diff; k++) missing.push(prev + k * DAY);
+    gaps.push({ beforeIndex: i - 1, afterIndex: i, missing });
+  }
+  return gaps;
+}
+
+/** 前後の実測フォロワー数の間を等分して、欠損日の推定値を返す */
+function interpolateFollowers(before, after, count) {
+  const out = [];
+  for (let k = 1; k <= count; k++) {
+    out.push(Math.round(before + (after - before) * k / (count + 1)));
+  }
+  return out;
+}
+
+/**
+ * 行の日付 D に対応する日次指標を取り直す。
+ * 定時収集（朝7時）の行は「前日のUTC日（JST 前日9:00〜当日9:00）」の集計に当たるため、同じ窓を指定する。
+ * 主要指標が取れなければ例外（0で埋めない）。
+ */
+function fetchAccountDayMetrics(igUserId, rowDateUtcMs) {
+  const until = Math.floor(rowDateUtcMs / 1000);
+  const since = until - 86400;
+  const out = {};
+
+  const res = callApi(`${igUserId}/insights`, {
+    metric: Object.keys(ACCOUNT_DAY_METRICS).join(','),
+    metric_type: 'total_value',
+    period: 'day',
+    since: since,
+    until: until,
+  });
+  if (!res.data || res.data.length === 0) throw new Error('日次指標が空で返りました');
+  for (const item of res.data) {
+    const header = ACCOUNT_DAY_METRICS[item.name];
+    if (header && item.total_value) out[header] = item.total_value.value || 0;
+  }
+  if (out['閲覧数'] === undefined) throw new Error('閲覧数が取得できませんでした');
+
+  try {
+    const reachRes = callApi(`${igUserId}/insights`, {
+      metric: 'reach', period: 'day', metric_type: 'total_value', breakdown: 'follow_type',
+      since: since, until: until,
+    });
+    const item = reachRes.data && reachRes.data[0];
+    if (item && item.total_value) {
+      const results = item.total_value.breakdowns && item.total_value.breakdowns.length > 0
+        ? item.total_value.breakdowns[0].results : [];
+      let follower = 0;
+      let nonFollower = 0;
+      for (const r of results) {
+        const dim = (r.dimension_values && r.dimension_values[0]) || '';
+        if (dim === 'FOLLOWER') follower = r.value || 0;
+        else if (dim === 'NON_FOLLOWER') nonFollower = r.value || 0;
+      }
+      const total = item.total_value.value || 0;
+      out['フォロワーリーチ'] = follower;
+      out['フォロワー外リーチ'] = nonFollower;
+      out['フォロワー外リーチ比率(%)'] = total > 0 ? +(nonFollower / total * 100).toFixed(1) : '';
+    }
+  } catch (e) { /* リーチ内訳は任意。取れなければ空欄のまま */ }
+
+  return out;
+}
+
+function backfillAccountGaps() {
+  const ui = SpreadsheetApp.getUi();
+  let writing = false;
+  try {
+    const igUserId = getSetting('IG_USER_ID');
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAMES.ACCOUNT);
+    if (!sheet || sheet.getLastRow() < 3) {
+      ui.alert('欠損日の補完', 'アカウント全体のデータがありません。', ui.ButtonSet.OK);
+      return;
+    }
+    ensureColumns(sheet, HEADERS.ACCOUNT);
+    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    const col = name => headers.indexOf(name) + 1; // 1-based（0なら列なし）
+
+    // 直近の行だけ調べる（古い欠損はAPIの取得範囲外）
+    const lastRow = sheet.getLastRow();
+    const firstRow = Math.max(2, lastRow - 45);
+    const dates = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, 1).getDisplayValues().map(r => r[0]);
+    const todayMs = parseSheetDate(Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/M/d'));
+    const oldest = todayMs - BACKFILL_MAX_DAYS_AGO * 86400000;
+    const gaps = findAccountGaps(dates).filter(g => g.missing[0] >= oldest);
+
+    if (gaps.length === 0) {
+      ui.alert('欠損日の補完', `直近${BACKFILL_MAX_DAYS_AGO}日に欠損日はありません。`, ui.ButtonSet.OK);
+      return;
+    }
+
+    // ── 取得（まだ書き込まない） ──
+    const plans = [];
+    for (const gap of gaps) {
+      const beforeRow = firstRow + gap.beforeIndex;
+      const afterRow = firstRow + gap.afterIndex;
+      const followersBefore = Number(sheet.getRange(beforeRow, col('フォロワー数')).getValue());
+      const followersAfter = Number(sheet.getRange(afterRow, col('フォロワー数')).getValue());
+      const estimates = interpolateFollowers(followersBefore, followersAfter, gap.missing.length);
+
+      const rows = gap.missing.map((ms, k) => ({
+        date: formatSheetDate(ms),
+        followers: estimates[k],
+        delta: estimates[k] - (k === 0 ? followersBefore : estimates[k - 1]),
+        metrics: fetchAccountDayMetrics(igUserId, ms),
+      }));
+      const afterDateMs = parseSheetDate(dates[gap.afterIndex]);
+      plans.push({
+        gap, beforeRow, afterRow, rows,
+        after: {
+          date: dates[gap.afterIndex],
+          delta: followersAfter - estimates[estimates.length - 1],
+          recordedViews: sheet.getRange(afterRow, col('閲覧数')).getValue(),
+          metrics: fetchAccountDayMetrics(igUserId, afterDateMs),
+        },
+        // 照合用: 欠損直前の正常な行を同じ方法で取り直し、記録済みの値と見比べる
+        check: {
+          date: dates[gap.beforeIndex],
+          recordedViews: sheet.getRange(beforeRow, col('閲覧数')).getValue(),
+          refetchedViews: fetchAccountDayMetrics(igUserId, parseSheetDate(dates[gap.beforeIndex]))['閲覧数'],
+        },
+      });
+    }
+
+    // ── 確認 ──
+    const n = v => Number(v).toLocaleString();
+    let text = '次の内容で書き込みます。\n';
+    for (const plan of plans) {
+      text += `\n【照合】${plan.check.date} の閲覧数: 記録 ${n(plan.check.recordedViews)} / 取り直し ${n(plan.check.refetchedViews)}\n`
+        + '（取り直しは丸1日分なので、記録より少し多い程度なら正常です。大きく違う場合は「いいえ」を選んでください）\n\n';
+      for (const r of plan.rows) {
+        text += `追加 ${r.date}: 閲覧 ${n(r.metrics['閲覧数'])} / インタラクション ${n(r.metrics['インタラクション数'] || 0)} / フォロワー 約${n(r.followers)}（推定）\n`;
+      }
+      text += `修正 ${plan.after.date}: 閲覧 ${n(plan.after.recordedViews)} → ${n(plan.after.metrics['閲覧数'])}、フォロワー増減 → ${plan.after.delta}\n`;
+    }
+    text += '\n書き込みますか？';
+    if (ui.alert('欠損日の補完', text, ui.ButtonSet.YES_NO) !== ui.Button.YES) {
+      writeLog('INFO', '欠損日の補完: 確認ダイアログで中止');
+      return;
+    }
+
+    // ── 書き込み（行番号がずれないよう、下の欠損区間から処理する） ──
+    const writeMetrics = (row, metrics) => {
+      for (const name in metrics) {
+        if (col(name) > 0) sheet.getRange(row, col(name)).setValue(metrics[name]);
+      }
+    };
+    let added = 0;
+    writing = true;
+    for (const plan of plans.slice().reverse()) {
+      writeMetrics(plan.afterRow, plan.after.metrics);
+      sheet.getRange(plan.afterRow, col('フォロワー増減')).setValue(plan.after.delta);
+
+      sheet.insertRowsAfter(plan.beforeRow, plan.rows.length);
+      plan.rows.forEach((r, k) => {
+        const row = plan.beforeRow + 1 + k;
+        sheet.getRange(row, 1).setValue(r.date);
+        sheet.getRange(row, col('フォロワー数')).setValue(r.followers);
+        sheet.getRange(row, col('フォロワー増減')).setValue(r.delta);
+        writeMetrics(row, r.metrics);
+        added++;
+      });
+    }
+
+    const summary = plans.map(p => p.rows.map(r => r.date).join(', ')).join(', ');
+    writeLog('INFO', `欠損日の補完: ${added}日分を追加（${summary}）。フォロワー数は前後からの推定値、フォロワー属性は空欄`);
+    ui.alert('欠損日の補完', `${added}日分を追加しました。\n${summary}`, ui.ButtonSet.OK);
+  } catch (e) {
+    writeLog('ERROR', `欠損日の補完に失敗: ${e.message}`);
+    ui.alert('欠損日の補完に失敗', e.message + '\n\n' + (writing
+      ? '書き込みの途中で止まりました。アカウント全体シートの末尾付近を確認してください。'
+      : 'シートには何も書き込んでいません。'), ui.ButtonSet.OK);
+  }
+}
+
+
+// ══════════════════════════════════════════
 // メイン処理⑤：ハッシュタグ投稿の収集（UGC紹介候補）
 // ──────────────────────────────────────────
 // 設定シート HASHTAGS にカンマ区切りで指定（#は不要）。例: my_aso,阿蘇
@@ -1814,6 +2040,7 @@ function onOpen() {
     .addItem('ストーリーズのみ取得', 'collectStoriesInsights')
     .addItem('アカウント全体のみ取得', 'collectAccountInsights')
     .addItem('当日フォロワー外リーチを補完', 'backfillTodayNonFollowerReach')
+    .addItem('欠損日を補完（アカウント全体）', 'backfillAccountGaps')
     .addSeparator()
     .addItem('リールサムネイル一括取得', 'backfillReelThumbnails')
     .addSeparator()
