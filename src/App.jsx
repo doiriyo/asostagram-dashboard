@@ -5,7 +5,51 @@ import {
 } from 'recharts'
 
 // ── API設定 ──
-const API_URL = 'https://script.google.com/macros/s/AKfycbxsc_jxDYbCii17j3z4VQxWigMogJA9Evu4JtrX79VPU8FJDMTYIoyXYz1-ESL0dVfv6g/exec'
+// 開発時は .env.local の VITE_API_URL で差し替え可能（モックや検証用デプロイ向け）
+const API_URL = import.meta.env.VITE_API_URL
+  || 'https://script.google.com/macros/s/AKfycbxsc_jxDYbCii17j3z4VQxWigMogJA9Evu4JtrX79VPU8FJDMTYIoyXYz1-ESL0dVfv6g/exec'
+
+// ── 編集キー（書き込み保護） ──
+// GASの設定シート WRITE_KEY と同じ合言葉。コードには含めず、このブラウザにだけ保存する
+const WRITE_KEY_STORAGE = 'asosta_write_key'
+const getWriteKey = () => { try { return localStorage.getItem(WRITE_KEY_STORAGE) || '' } catch { return '' } }
+const setWriteKey = (v) => { try { v ? localStorage.setItem(WRITE_KEY_STORAGE, v) : localStorage.removeItem(WRITE_KEY_STORAGE) } catch { /* 保存不可でも続行 */ } }
+
+/**
+ * 書き込みリクエスト。編集キーが違う場合は入力を求めて1回だけ再試行する。
+ * @returns {Promise<boolean>} 保存できたら true
+ */
+const apiWrite = async (params, { retried = false } = {}) => {
+  const query = new URLSearchParams({ ...params, wk: getWriteKey() })
+  let json
+  try {
+    json = await (await fetch(`${API_URL}?${query}`)).json()
+  } catch {
+    window.alert('保存できませんでした（通信エラー）。時間をおいて再度お試しください。')
+    return false
+  }
+  if (json.error === 'unauthorized') {
+    if (retried) {
+      window.alert('編集キーが正しくないため、保存できませんでした。')
+      return false
+    }
+    const entered = window.prompt('保存には編集キーが必要です。編集キーを入力してください。')
+    if (!entered) return false
+    setWriteKey(entered.trim())
+    return apiWrite(params, { retried: true })
+  }
+  if (json.error) {
+    window.alert(`保存できませんでした: ${json.error}`)
+    return false
+  }
+  return true
+}
+
+// ── 表示用キャッシュ ──
+// 前回取得したデータを即表示し、裏で最新を取りにいく（GASの応答に数秒かかるため）
+const CACHE_STORAGE = 'asosta_data_cache_v1'
+const loadCache = () => { try { return JSON.parse(localStorage.getItem(CACHE_STORAGE) || 'null') } catch { return null } }
+const saveCache = (payload) => { try { localStorage.setItem(CACHE_STORAGE, JSON.stringify(payload)) } catch { /* 容量超過時は保存しない */ } }
 
 // ── カラーテーマ ──
 const C = {
@@ -980,6 +1024,137 @@ function StoriesTab({ data }) {
 }
 
 
+// ── ハッシュタグタブ（UGC紹介候補） ──
+
+const HASHTAG_STATUSES = ['', '候補', '紹介済み', '対象外']
+const HASHTAG_STATUS_COLORS = { '候補': C.blue, '紹介済み': C.accent, '対象外': C.textMuted }
+const HASHTAG_MEDIA_LABELS = { IMAGE: '静止画', CAROUSEL_ALBUM: 'カルーセル', VIDEO: '動画' }
+const HASHTAG_PER_PAGE = 24
+
+const HashtagThumb = ({ row }) => {
+  const [failed, setFailed] = useState(false)
+  const driveId = row['サムネイルDriveID']
+  const src = driveId ? `https://drive.google.com/thumbnail?id=${driveId}&sz=w400` : row['画像URL']
+  if (!src || failed) {
+    return (
+      <div style={{
+        aspectRatio: '1 / 1', display: 'flex', alignItems: 'center', justifyContent: 'center',
+        background: C.cardBorder, color: C.textMuted, fontSize: 11,
+      }}>{row['メディアタイプ'] === 'VIDEO' ? '🎬 動画' : '画像なし'}</div>
+    )
+  }
+  return (
+    <img src={src} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)}
+      style={{ width: '100%', aspectRatio: '1 / 1', objectFit: 'cover', display: 'block' }} />
+  )
+}
+
+function HashtagTab({ data, onSaveStatus }) {
+  const [sort, setSort] = useState('new')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [tagFilter, setTagFilter] = useState('all')
+  const [page, setPage] = useState(1)
+
+  if (!data || data.length === 0) {
+    return <ErrorMsg message="ハッシュタグのデータがまだありません（GASの設定シート HASHTAGS を設定し、収集を実行してください）" />
+  }
+
+  const tags = [...new Set(data.map(d => d['ハッシュタグ']).filter(Boolean))]
+  const countBy = (status) => data.filter(d => (d['ステータス'] || '') === status).length
+
+  const filtered = data
+    .filter(d => statusFilter === 'all' || (d['ステータス'] || '') === statusFilter)
+    .filter(d => tagFilter === 'all' || d['ハッシュタグ'] === tagFilter)
+    .sort((a, b) => sort === 'likes'
+      ? (Number(b['いいね']) || 0) - (Number(a['いいね']) || 0)
+      : (parseDate(b['投稿日時'])?.getTime() || 0) - (parseDate(a['投稿日時'])?.getTime() || 0))
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / HASHTAG_PER_PAGE))
+  const safePage = Math.min(page, totalPages)
+  const pageRows = filtered.slice((safePage - 1) * HASHTAG_PER_PAGE, safePage * HASHTAG_PER_PAGE)
+
+  const selectStyle = {
+    padding: '6px 10px', border: `1px solid ${C.cardBorder}`, borderRadius: 6,
+    background: C.bg, fontSize: 12, color: C.textSub,
+  }
+  const onFilter = (setter) => (e) => { setter(e.target.value); setPage(1) }
+
+  return (
+    <div>
+      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        <KpiCard label="収集した投稿" value={data.length.toLocaleString()} accent />
+        <KpiCard label="未選定" value={countBy('').toLocaleString()} />
+        <KpiCard label="候補" value={countBy('候補').toLocaleString()} />
+        <KpiCard label="紹介済み" value={countBy('紹介済み').toLocaleString()} />
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <SectionTitle>ハッシュタグ投稿（{filtered.length.toLocaleString()}件）</SectionTitle>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {tags.length > 1 && (
+            <select aria-label="ハッシュタグで絞り込み" value={tagFilter} onChange={onFilter(setTagFilter)} style={selectStyle}>
+              <option value="all">すべてのタグ</option>
+              {tags.map(t => <option key={t} value={t}>#{t}</option>)}
+            </select>
+          )}
+          <select aria-label="ステータスで絞り込み" value={statusFilter} onChange={onFilter(setStatusFilter)} style={selectStyle}>
+            <option value="all">すべての状態</option>
+            {HASHTAG_STATUSES.map(st => <option key={st} value={st}>{st || '未選定'}</option>)}
+          </select>
+          <select aria-label="並び順" value={sort} onChange={onFilter(setSort)} style={selectStyle}>
+            <option value="new">新着順</option>
+            <option value="likes">いいね順</option>
+          </select>
+        </div>
+      </div>
+
+      {filtered.length === 0 ? (
+        <div style={{ padding: 32, textAlign: 'center', color: C.textMuted, fontSize: 13 }}>条件に合う投稿がありません</div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 12 }}>
+          {pageRows.map(row => {
+            const status = row['ステータス'] || ''
+            return (
+              <div key={row['URL'] || row['メディアID']} style={{
+                background: C.bg, border: `1px solid ${C.cardBorder}`, borderRadius: 10, overflow: 'hidden',
+                borderTop: `3px solid ${HASHTAG_STATUS_COLORS[status] || C.cardBorder}`,
+                opacity: status === '対象外' ? 0.55 : 1,
+              }}>
+                <a href={row['URL']} target="_blank" rel="noopener noreferrer" title="Instagramで開く" style={{ display: 'block', textDecoration: 'none' }}>
+                  <HashtagThumb row={row} />
+                </a>
+                <div style={{ padding: '8px 10px 10px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: C.textMuted }}>
+                    <span>{formatDateLong(row['投稿日時'])}</span>
+                    <span>{HASHTAG_MEDIA_LABELS[row['メディアタイプ']] || row['メディアタイプ']}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: C.textSub, fontWeight: 600, margin: '4px 0' }}>
+                    ♥ {(Number(row['いいね']) || 0).toLocaleString()}　💬 {(Number(row['コメント']) || 0).toLocaleString()}
+                  </div>
+                  <div style={{
+                    fontSize: 11, color: C.textSub, lineHeight: 1.5, height: '3em', overflow: 'hidden',
+                    display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical',
+                  }}>{row['キャプション'] || '（キャプションなし）'}</div>
+                  <select aria-label="ステータス" value={status}
+                    onChange={(e) => onSaveStatus(row['URL'], e.target.value)}
+                    style={{ ...selectStyle, width: '100%', marginTop: 8, fontWeight: 600, color: HASHTAG_STATUS_COLORS[status] || C.textSub }}>
+                    {HASHTAG_STATUSES.map(st => <option key={st} value={st}>{st || '未選定'}</option>)}
+                  </select>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+      <Pagination currentPage={safePage} totalPages={totalPages} onPageChange={setPage} />
+      <div style={{ marginTop: 12, fontSize: 10, color: C.textMuted }}>
+        ※ Instagram APIの仕様上、投稿者のユーザー名は取得できません。画像をクリックして投稿を開いて確認してください。
+      </div>
+    </div>
+  )
+}
+
+
 // ── メインApp ──
 
 export default function App() {
@@ -988,49 +1163,96 @@ export default function App() {
   const [titleMap, setTitleMap] = useState({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const [refreshing, setRefreshing] = useState(false)
   const [lastUpdated, setLastUpdated] = useState(null)
 
+  const [stale, setStale] = useState(false)
+
   const fetchData = useCallback(async () => {
-    setLoading(true)
+    // 前回のデータがあれば即表示し、最新は裏で取得する
+    const cached = loadCache()
+    if (cached?.data) {
+      setData(cached.data)
+      setTitleMap(cached.titleMap || {})
+      setLastUpdated(new Date(cached.savedAt))
+      setLoading(false)
+    } else {
+      setLoading(true)
+    }
+    setRefreshing(true)
     setError(null)
     try {
-      const res = await fetch(`${API_URL}?type=all`)
-      const json = await res.json()
-      setData({
+      // ハッシュタグは別リクエスト（GAS側が未対応・未設定でも他のタブは表示する）
+      const [json, hashtagJson] = await Promise.all([
+        fetch(`${API_URL}?type=all`).then(r => r.json()),
+        fetch(`${API_URL}?type=hashtag`).then(r => r.json()).catch(() => null),
+      ])
+      if (json.error) throw new Error(json.error)
+      const nextData = {
         account: json.account?.data || [],
         feed: json.feed?.data || [],
         reels: json.reels?.data || [],
         stories: json.stories?.data || [],
-      })
-      setTitleMap(json.titles?.data || {})
-      setLastUpdated(new Date())
+        hashtag: hashtagJson?.data || [],
+      }
+      const nextTitles = json.titles?.data || {}
+      const now = new Date()
+      setData(nextData)
+      setTitleMap(nextTitles)
+      setLastUpdated(now)
+      setStale(false)
+      saveCache({ data: nextData, titleMap: nextTitles, savedAt: now.toISOString() })
     } catch (e) {
-      setError(`データの取得に失敗しました: ${e.message}`)
+      if (cached?.data) setStale(true) // 前回のデータは表示したまま、古いことだけ知らせる
+      else setError(`データの取得に失敗しました: ${e.message}`)
     } finally {
       setLoading(false)
+      setRefreshing(false)
     }
   }, [])
 
   const handleSaveTitle = useCallback(async (contentKey, title) => {
-    setTitleMap(prev => ({ ...prev, [contentKey]: title }))
-    try {
-      const params = new URLSearchParams({ action: 'setTitle', key: contentKey, title })
-      await fetch(`${API_URL}?${params}`)
-    } catch { /* 保存失敗時もローカル状態は維持 */ }
+    let previous
+    setTitleMap(prev => { previous = prev[contentKey]; return { ...prev, [contentKey]: title } })
+    const ok = await apiWrite({ action: 'setTitle', key: contentKey, title })
+    if (!ok) setTitleMap(prev => ({ ...prev, [contentKey]: previous })) // 保存失敗時は元に戻す
   }, [])
 
   const handleSaveFollowers = useCallback(async (mediaId, value) => {
-    // ローカル状態を即時更新
-    setData(prev => ({
+    const patch = (v) => setData(prev => ({
       ...prev,
       reels: prev.reels.map(r =>
-        String(r['メディアID']) === String(mediaId) ? { ...r, '獲得フォロワー数': value } : r
+        String(r['メディアID']) === String(mediaId) ? { ...r, '獲得フォロワー数': v } : r
       ),
     }))
-    try {
-      const params = new URLSearchParams({ action: 'setReelFollowers', mediaId, value: String(value) })
-      await fetch(`${API_URL}?${params}`)
-    } catch { /* 保存失敗時もローカル状態は維持 */ }
+    let previous
+    setData(prev => {
+      previous = prev.reels.find(r => String(r['メディアID']) === String(mediaId))?.['獲得フォロワー数']
+      return prev
+    })
+    patch(value) // ローカル状態を即時更新
+    const ok = await apiWrite({ action: 'setReelFollowers', mediaId, value: String(value) })
+    if (!ok) patch(previous)
+  }, [])
+
+  const handleSaveHashtagStatus = useCallback(async (url, status) => {
+    const patch = (v) => setData(prev => ({
+      ...prev,
+      hashtag: (prev.hashtag || []).map(h => h['URL'] === url ? { ...h, 'ステータス': v } : h),
+    }))
+    let previous
+    setData(prev => {
+      previous = (prev.hashtag || []).find(h => h['URL'] === url)?.['ステータス'] || ''
+      return prev
+    })
+    patch(status)
+    const ok = await apiWrite({ action: 'setHashtagStatus', url, status })
+    if (!ok) patch(previous)
+  }, [])
+
+  const handleEditKey = useCallback(() => {
+    const entered = window.prompt('編集キーを入力してください（空欄で削除）', getWriteKey())
+    if (entered !== null) setWriteKey(entered.trim())
   }, [])
 
   useEffect(() => { fetchData() }, [fetchData])
@@ -1040,6 +1262,7 @@ export default function App() {
     { key: 'feed', label: '通常投稿', icon: '🏔' },
     { key: 'reels', label: 'リール', icon: '🎬' },
     { key: 'stories', label: 'ストーリーズ', icon: '📱' },
+    { key: 'hashtag', label: 'ハッシュタグ', icon: '#️⃣' },
   ]
 
   return (
@@ -1056,10 +1279,15 @@ export default function App() {
             </h1>
           </div>
           <div style={{ textAlign: 'right', fontSize: 11, color: C.textMuted }}>
-            {lastUpdated && <div>最終取得: {lastUpdated.toLocaleString('ja-JP')}</div>}
-            <button onClick={fetchData} style={{
-              marginTop: 4, padding: '4px 12px', border: `1px solid ${C.cardBorder}`,
+            {lastUpdated && <div>最終取得: {lastUpdated.toLocaleString('ja-JP')}{refreshing && '（更新中…）'}</div>}
+            {stale && <div style={{ color: C.red }}>最新データを取得できませんでした。前回のデータを表示しています</div>}
+            <button onClick={handleEditKey} style={{
+              marginTop: 4, marginRight: 6, padding: '4px 12px', border: `1px solid ${C.cardBorder}`,
               borderRadius: 6, background: C.bg, fontSize: 11, cursor: 'pointer', color: C.textSub,
+            }}>🔑 編集キー</button>
+            <button onClick={fetchData} disabled={refreshing} style={{
+              marginTop: 4, padding: '4px 12px', border: `1px solid ${C.cardBorder}`,
+              borderRadius: 6, background: C.bg, fontSize: 11, cursor: refreshing ? 'default' : 'pointer', color: C.textSub,
             }}>↻ 更新</button>
           </div>
         </div>
@@ -1092,6 +1320,7 @@ export default function App() {
           {tab === 'feed' && <FeedTab data={data.feed} titleMap={titleMap} onSaveTitle={handleSaveTitle} />}
           {tab === 'reels' && <ReelsTab data={data.reels} titleMap={titleMap} onSaveTitle={handleSaveTitle} onSaveFollowers={handleSaveFollowers} />}
           {tab === 'stories' && <StoriesTab data={data.stories} />}
+          {tab === 'hashtag' && <HashtagTab data={data.hashtag} onSaveStatus={handleSaveHashtagStatus} />}
         </>
       )}
 
